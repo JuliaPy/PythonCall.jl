@@ -1,7 +1,7 @@
 # This module gets modified by PythonCall when it is loaded, e.g. to include Core, Base
 # and Main modules.
 
-__version__ = '0.9.36'
+__version__ = '0.9.37'
 
 _newmodule = None
 
@@ -45,6 +45,35 @@ class JuliaError(Exception):
     @property
     def backtrace(self):
         return self.args[1]
+
+def _init_jlwrap():
+    # Called by PythonCall once the native ValueBase type is available.
+    global RawValue, AnyValue, IteratorValue, TypeValue
+    global ModuleValue, IOValueBase, BinaryIOValue, TextIOValue
+    global NumberValue, ComplexValue, RealValue, RationalValue
+    global IntegerValue, ArrayValue, VectorValue, DictValue
+    global SetValue, CallbackValue
+    from ._jlwrap import (
+        RawValue,
+        AnyValue,
+        IteratorValue,
+        TypeValue,
+        ModuleValue,
+        IOValueBase,
+        BinaryIOValue,
+        TextIOValue,
+        NumberValue,
+        ComplexValue,
+        RealValue,
+        RationalValue,
+        IntegerValue,
+        ArrayValue,
+        VectorValue,
+        DictValue,
+        SetValue,
+        CallbackValue,
+    )
+
 
 CONFIG = {'inited': False}
 
@@ -166,7 +195,7 @@ def init():
     CONFIG['opt_compile'] = choice('compile', ['yes', 'no', 'all', 'min'])[0]
     CONFIG["opt_trace_compile"] = option('trace_compile')[0]
     CONFIG["opt_trace_compile_timing"] = flag('trace_compile_timing')[0]
-    CONFIG['opt_compiled_modules'] = choice('compiled_modules', ['yes', 'no'])[0]
+    CONFIG['opt_compiled_modules'] = choice('compiled_modules', ['yes', 'no', 'existing', 'strict'])[0]
     CONFIG['opt_depwarn'] = choice('depwarn', ['yes', 'no', 'error'])[0]
     CONFIG['opt_inline'] = choice('inline', ['yes', 'no'])[0]
     CONFIG['opt_min_optlevel'] = choice('min_optlevel', ['0', '1', '2', '3'])[0]

@@ -160,9 +160,16 @@ function init_context()
             else
                 exe_path = abspath(exe_path, "bin", "python")::String
             end
-        elseif startswith(exe_path, "@")
+        elseif startswith(exe_path, "@") && exe_path != "@ENV"
             error("invalid exe: $exe_path")
         else
+            if exe_path == "@ENV"
+                exe_path = get(ENV, "JULIA_PYTHONCALL_EXE", "")
+                if isempty(exe_path)
+                    error("PythonCall's `exe` preference is set to `@ENV`, but JULIA_PYTHONCALL_EXE is not set.")
+                end
+            end
+
             # Otherwise we use the Python specified
             CTX.which = :unknown
             if isabspath(exe_path)
@@ -327,8 +334,8 @@ function init_context()
         error("Cannot parse version from version string: $(repr(verstr))")
     end
     CTX.version = VersionNumber(vermatch.match)
-    v"3.10" ≤ CTX.version < v"4" || error(
-        "Only Python 3.10+ is supported, this is Python $(CTX.version) at $(CTX.exe_path===missing ? "unknown location" : CTX.exe_path).",
+    v"3.11" ≤ CTX.version < v"4" || error(
+        "Only Python 3.11+ is supported, this is Python $(CTX.version) at $(CTX.exe_path===missing ? "unknown location" : CTX.exe_path).",
     )
     CTX.is_free_threaded = occursin("free-threading build", verstr)
 

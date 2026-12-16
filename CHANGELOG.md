@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+* Add Arrow.jl extension: `pytable(src, :pyarrow)` and `pyconvert(Arrow.Table, x)` for
+  `pyarrow` tables, record batches and readers, via the Arrow C stream interface.
 * Add `exe=@ENV` preference to read `JULIA_PYTHONCALL_EXE` without loading CondaPkg.
 * Improved TTFX in JuliaCall.
 * Minimum supported Python version is now 3.11.

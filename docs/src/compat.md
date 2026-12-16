@@ -33,6 +33,19 @@ In the other direction, the following functions can be used to convert any
 pytable
 ```
 
+### Arrow
+
+If [Arrow.jl](https://github.com/apache/arrow-julia) (v3 or later) is loaded, tables can be
+exchanged with [`pyarrow`](https://arrow.apache.org/docs/python/) through the Arrow C stream
+interface instead of element-by-element conversion:
+
+- `pytable(src, :pyarrow)` converts any Tables.jl-compatible table to a `pyarrow.Table`.
+- `pyconvert(Arrow.Table, x)` converts a `pyarrow.Table`, `pyarrow.RecordBatch` or
+  `pyarrow.RecordBatchReader` to an `Arrow.Table`.
+
+See the Arrow.jl documentation on the C data interface for what is copied and for
+threading caveats.
+
 ## MatPlotLib / PyPlot / Seaborn
 
 MatPlotLib figures can be shown with Julia's display mechanism,

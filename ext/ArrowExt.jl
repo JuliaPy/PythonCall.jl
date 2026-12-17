@@ -10,8 +10,7 @@ using Arrow: Arrow
 # The struct's address is passed with pyarrow's `_import_from_c` and `_export_to_c`, as in
 # the Arrow.jl documentation. These are not public API. The public alternative is the
 # `__arrow_c_stream__` PyCapsule protocol, which would also let us import from libraries
-# other than pyarrow. It is not used here because exporting through it needs a
-# heap-allocated stream, a capsule destructor and a Python wrapper object.
+# other than pyarrow.
 function with_stream(f)
     stream = Ref{Arrow.CArrowArrayStream}()
     GC.@preserve stream f(Base.unsafe_convert(Ptr{Arrow.CArrowArrayStream}, stream))

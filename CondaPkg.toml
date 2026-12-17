@@ -18,5 +18,6 @@ channel = "conda-forge"
 [dev.deps]
 numpy = ""
 pandas = ""
+pyarrow = ""
 pyside6 = ""
 matplotlib = ""

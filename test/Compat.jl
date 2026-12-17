@@ -136,3 +136,71 @@ end
         )
     end
 end
+
+@testitem "Arrow.jl" setup=[Setup] begin
+    using Arrow
+    if Setup.devdeps
+        pa = pyimport("pyarrow")
+        @testset "pytable" begin
+            x = (x = [1, 2, 3], y = ["a", missing, "c"], z = [[1.0], Float64[], [2.0, 3.0]])
+            y = pytable(x, :pyarrow)
+            @test pyisinstance(y, pa.Table)
+            @test pyeq(Bool, y.column_names, pylist(["x", "y", "z"]))
+            @test pyeq(Bool, y.column("x").to_pylist(), pylist([1, 2, 3]))
+            @test pyeq(Bool, y.column("y").to_pylist(), pylist(["a", nothing, "c"]))
+            @test pyconvert(Vector{Vector{Float64}}, y.column("z").to_pylist()) == x.z
+            y.validate(full = true)
+            # keyword arguments are passed to Arrow
+            y = pytable((x = ["a", "b", "a"],), :pyarrow; dictencode = true)
+            @test pytruth(pa.types.is_dictionary(y.schema.field("x").type))
+        end
+        @testset "pyconvert" begin
+            x = pa.table(
+                pydict(
+                    x = pa.array(pylist([1, 2, nothing])),
+                    y = pa.array(pylist(["a", nothing, "c"])),
+                    z = pa.array(pylist(["u", "v", "u"])).dictionary_encode(),
+                ),
+            )
+            y = pyconvert(Arrow.Table, x)
+            @test y isa Arrow.Table
+            @test isequal(collect(y.x), [1, 2, missing])
+            @test isequal(collect(y.y), ["a", missing, "c"])
+            @test collect(y.z) == ["u", "v", "u"]
+            # record batches and readers
+            @test isequal(
+                collect(pyconvert(Arrow.Table, x.to_batches()[0]).x),
+                [1, 2, missing],
+            )
+            @test isequal(collect(pyconvert(Arrow.Table, x.to_reader()).x), [1, 2, missing])
+            # multiple batches
+            y = pyconvert(Arrow.Table, pa.concat_tables(pylist([x, x])))
+            @test isequal(collect(y.x), [1, 2, missing, 1, 2, missing])
+            # empty
+            @test isempty(pyconvert(Arrow.Table, x.slice(0, 0)).x)
+            # Arrow.Table is the canonical conversion
+            @test pyconvert(Any, x) isa Arrow.Table
+        end
+        @testset "lifetime" begin
+            # the Arrow.Table keeps the Python buffers alive
+            y = pyconvert(Arrow.Table, pa.table(pydict(x = pa.array(pylist(1:10_000)))))
+            GC.gc()
+            pyimport("gc").collect()
+            @test sum(y.x) == sum(1:10_000)
+            # the pyarrow.Table keeps the Julia buffers alive
+            y = pytable((x = collect(1:10_000),), :pyarrow)
+            GC.gc()
+            @test pyeq(
+                Bool,
+                pyimport("pyarrow.compute").sum(y.column("x")).as_py(),
+                sum(1:10_000),
+            )
+        end
+        @testset "roundtrip" begin
+            x = (x = collect(1:100), y = string.(1:100))
+            y = pyconvert(Arrow.Table, pytable(x, :pyarrow))
+            @test collect(y.x) == x.x
+            @test collect(y.y) == x.y
+        end
+    end
+end

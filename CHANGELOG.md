@@ -11,6 +11,7 @@
   `libssl`, whose compiled-in certificate paths do not exist outside the build
   container, so every HTTPS request from Python fails with
   `CERTIFICATE_VERIFY_FAILED` ([#651](https://github.com/JuliaPy/PythonCall.jl/issues/651)).
+* Bug fixes.
 
 ## 0.9.37 (2026-10-12)
 * Compatibility fix with Python 3.15 from conda-forge, which no longer bundles libpython.

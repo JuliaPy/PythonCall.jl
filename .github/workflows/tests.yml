@@ -30,6 +30,10 @@ jobs:
           jlversion: '1'
           pythonexe: python
           pyversion: '3.14t'
+        - os: ubuntu-latest
+          jlversion: '1'
+          pythonexe: python
+          pyversion: '3.15t'
 
     steps:
       - uses: actions/checkout@v7
@@ -105,6 +109,9 @@ jobs:
           juliaexe: julia
         - os: ubuntu-latest
           pyversion: '3.14t'
+          juliaexe: '@JuliaPkg'
+        - os: ubuntu-latest
+          pyversion: '3.15t'
           juliaexe: '@JuliaPkg'
     env:
       MANUAL_TEST_PROJECT: /tmp/juliacall-test-project

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.38 (2026-12-25)
 * Add `exe=@ENV` preference to read `JULIA_PYTHONCALL_EXE` without loading CondaPkg.
 * Improved TTFX in JuliaCall.
 * Minimum supported Python version is now 3.11.
@@ -12,6 +12,7 @@
   container, so every HTTPS request from Python fails with
   `CERTIFICATE_VERIFY_FAILED` ([#651](https://github.com/JuliaPy/PythonCall.jl/issues/651)).
 * Bug fixes.
+* 🎄 Merry Christmas!
 
 ## 0.9.37 (2026-10-12)
 * Compatibility fix with Python 3.15 from conda-forge, which no longer bundles libpython.

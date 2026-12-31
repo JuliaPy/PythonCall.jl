@@ -17,7 +17,7 @@ from . import Main, PythonCall
 import __main__
 
 _set_var = Main.jl_eval("(k, v) -> @eval $(Symbol(k)) = $v")
-_get_var = Main.jl_eval("k -> hasproperty(Main, Symbol(k)) ? PythonCall.pyjlraw(getproperty(Main, Symbol(k))) : nothing")
+_get_var = Main.jl_eval("k -> hasproperty(Main, Symbol(k)) ? PythonCall.pyjl(getproperty(Main, Symbol(k))) : nothing")
 _egal = Main.jl_eval("===")
 
 @magics_class
@@ -58,7 +58,7 @@ class JuliaMagics(Magics):
             v0 = cachevars.get(k)
             v1 = _get_var(k)
             if v1 is not None and (v0 is None or not _egal(v0, v1)):
-                __main__.__dict__[k] = v1._jl_any()
+                __main__.__dict__[k] = v1.jl_to_py()
         # return the value unless suppressed with trailing ";"
         if not code.strip().endswith(';'):
             return ans.jl_to_py()

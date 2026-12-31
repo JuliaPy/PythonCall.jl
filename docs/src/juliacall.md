@@ -30,7 +30,7 @@ from which all of Julia's functionality is available:
 jl.println("Hello from Julia!")
 # Hello from Julia!
 x = jl.rand(range(10), 3, 5)
-x._jl_display()
+x.jl_display()
 # 3×5 Matrix{Int64}:
 #  8  1  7  0  6
 #  9  2  1  4  0
@@ -44,7 +44,7 @@ In this example:
 - We called the `jl.println` function to print a message.
 - We called the `jl.rand` function to generate an array of random integers. Note that the
   first argument is `range(10)` which is converted to `0:9` in Julia.
-- We called its special `_jl_display()` to show it using Julia's display mechanism.
+- We called its special `jl_display()` to show it using Julia's display mechanism.
 - We called the `numpy.sum` function to sum each column of `x`. This automatically converted
   `x` to a NumPy array. (We could have done `jl.sum(x, dims=1)` too.)
 
@@ -55,11 +55,11 @@ import juliacall
 jl = juliacall.newmodule("SomeName")
 ```
 
-Julia modules have a special method `seval` which will evaluate a given piece of code given
+Julia modules have a special method `jl_eval` which will evaluate a given piece of code given
 as a string in the module. This is most frequently used to import modules:
 ```python
 from array import array
-jl.seval("using Statistics")
+jl.jl_eval("using Statistics")
 x = array('i', [1, 2, 3])
 jl.mean(x)
 # 2.0
@@ -69,7 +69,7 @@ jl.cor(x, y)
 ```
 
 What to read next:
-- The main functionality of this package is in `AnyValue` objects, which represent Julia
+- The main functionality of this package is in `Jl` objects, which represent Julia
   objects, [documented here](@ref julia-wrappers).
 - If you need to install Julia packages, [read here](@ref julia-deps).
 - When you call a Julia function, such as `jl.rand(...)` in the above example, its
@@ -155,73 +155,50 @@ be configured in two ways:
 From v0.9.22, JuliaCall supports multi-threading in Julia and/or Python, with some
 caveats.
 
-Most importantly, you can only call Python code while Python's
-[Global Interpreter Lock (GIL)](https://docs.python.org/3/glossary.html#term-global-interpreter-lock)
-is locked by the current thread. You can use JuliaCall from any Python thread, and the GIL
-will be locked whenever any JuliaCall function is used. However, to leverage the benefits
-of multi-threading, you can unlock the GIL while executing any Julia code that does not
-interact with Python.
-
-The simplest way to do this is using the `_jl_call_nogil` method on Julia functions to
-call the function with the GIL unlocked.
+JuliaCall borrows the Python thread state which entered Julia and automatically detaches it
+while arbitrary Julia code runs. Nested Python interaction from that Julia code temporarily
+reattaches the same state, and the borrowed state is restored before returning to Python.
 
 ```python
 from concurrent.futures import ThreadPoolExecutor, wait
 from juliacall import Main as jl
 pool = ThreadPoolExecutor(4)
-fs = [pool.submit(jl.Libc.systemsleep._jl_call_nogil, 5) for _ in range(4)]
+fs = [pool.submit(jl.Libc.systemsleep, 5) for _ in range(4)]
 wait(fs)
 ```
 
-In the above example, we call `Libc.systemsleep(5)` on four threads. Because we
-called it with `_jl_call_nogil`, the GIL was unlocked, allowing the threads to run in
-parallel, taking about 5 seconds in total.
-
-If we did not use `_jl_call_nogil` (i.e. if we did `pool.submit(jl.Libc.systemsleep, 5)`)
-then the above code will take 20 seconds because the sleeps run one after another.
-
-A Python package that loads Julia packages at import time can use `seval(..., nogil=True)`
-to load them while another Python thread imports Python modules. This is only safe if
-none of the Julia code interacts with Python, including the `__init__` functions of all
-the packages it loads. Packages built on PythonCall often call Python in `__init__`.
-
-```python
-import threading
-from juliacall import Main as jl
-t = threading.Thread(target=lambda: __import__("pandas"))
-t.start()
-jl.seval("using Statistics", nogil=True)
-t.join()
-```
-
-It is very important that any function called with `_jl_call_nogil` does not interact
-with Python at all unless it re-locks the GIL first, such as by using
-[`PythonCall.GIL.@lock`](@ref).
+PythonCall operations nested inside Julia callbacks are safe without explicit region calls.
 
 You can also use [multi-threading from Julia](@ref jl-multi-threading).
 
+### Caveat: First-time compilation on Julia 1.11
+
+On Julia 1.11, simultaneously entering a Julia call path which has not yet been compiled
+from multiple Python-created threads can deadlock in Julia's compiler and garbage collector.
+When supporting Julia 1.11, call the function once with representative argument types on a
+single thread before submitting it to a Python thread pool. This limitation does not apply to
+Julia 1.12 or later.
+
+Python-created threads are adopted by Julia automatically when they enter JuliaCall. Do not
+call `jl_adopt_thread()` yourself.
+
 ### Caveat: Julia's task scheduler
 
-If you try the above example with a Julia function that yields to the task scheduler,
-such as `sleep` instead of `Libc.systemsleep`, then you will likely experience a hang.
+If you use a Julia function which yields to the task scheduler, such as `sleep` instead of
+`Libc.systemsleep` in the example above, the Python thread waiting for the futures must
+periodically yield to Julia so that the Julia tasks can finish:
 
-In this case, you need to yield back to Julia's scheduler periodically to allow the task
-to continue. You can use the following pattern instead of `wait(fs)`:
 ```python
 jl_yield = getattr(jl, "yield")
 while True:
-  # yield to Julia's task scheduler
   jl_yield()
-  # wait for up to 0.1 seconds for the threads to finish
   state = wait(fs, timeout=0.1)
-  # if they finished then stop otherwise try again
   if not state.not_done:
     break
 ```
 
-Set the `timeout` parameter smaller to let Julia's scheduler cycle more frequently.
-
-Future versions of JuliaCall may provide tooling to make this simpler.
+This scheduler requirement is independent of Python thread-state management; ordinary
+JuliaCall calls still relinquish and restore Python resources automatically.
 
 ### [Caveat: Signal handling](@id py-multi-threading-signal-handling)
 

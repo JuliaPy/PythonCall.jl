@@ -21,8 +21,8 @@ print(pyconvert(String, output.decode()))
 '''
     result = subprocess.run(
         [
-            str(jl.seval("first(Base.julia_cmd().exec)")),
-            "--project=" + str(jl.seval("dirname(Base.active_project())")),
+            str(jl.jl_eval("first(Base.julia_cmd().exec)")),
+            "--project=" + str(jl.jl_eval("dirname(Base.active_project())")),
             "--startup-file=no",
             "-e",
             code,
@@ -41,19 +41,9 @@ def test_newmodule():
 
     jl = juliacall.Main
     m = juliacall.newmodule("TestModule")
-    assert isinstance(m, juliacall.ModuleValue)
+    assert isinstance(m, juliacall.Jl)
     assert jl.isa(m, jl.Module)
     assert str(jl.nameof(m)) == "TestModule"
-
-
-def test_convert():
-    import juliacall
-
-    jl = juliacall.Main
-    for x, t in [(None, jl.Nothing), (True, jl.Bool), ([1, 2, 3], jl.Vector)]:
-        y = juliacall.convert(t, x)
-        assert isinstance(y, juliacall.AnyValue)
-        assert jl.isa(y, t)
 
 
 def test_interactive():
@@ -91,15 +81,15 @@ def test_issue_394():
     f = lambda x: x + 1
     y = 5
     jl.x = x
-    assert jl.x is x
+    assert jl.x.jl_to_py() is x
     jl.f = f
-    assert jl.f is f
+    assert jl.f.jl_to_py() is f
     jl.y = y
-    assert jl.y is y
-    assert jl.x is x
-    assert jl.f is f
-    assert jl.y is y
-    assert jl.seval("f(x)") == 4
+    assert jl.y.jl_to_py() is y
+    assert jl.x.jl_to_py() is x
+    assert jl.f.jl_to_py() is f
+    assert jl.y.jl_to_py() is y
+    assert jl.jl_eval("f(x)").jl_to_py() == 4
 
 
 def test_issue_433():
@@ -107,11 +97,11 @@ def test_issue_433():
     from juliacall import Main as jl
 
     # Smoke test
-    jl.seval("x=1\nx=1")
+    jl.jl_eval("x=1\nx=1")
     assert jl.x == 1
 
     # Do multiple things
-    out = jl.seval(
+    out = jl.jl_eval(
         """
         function _issue_433_g(x)
             return x^2
@@ -125,7 +115,7 @@ def test_issue_433():
 def test_julia_gc():
     from juliacall import Main as jl
 
-    if jl.seval('v"1.11.0-" <= VERSION < v"1.11.3"'):
+    if jl.jl_eval('v"1.11.0-" <= VERSION < v"1.11.3"'):
         # Seems to be a Julia bug - hopefully fixed in 1.11.3
         pytest.skip("Test not yet supported on Julia 1.11+")
 
@@ -136,7 +126,7 @@ def test_julia_gc():
     # Debugging note: if you get segfaults, then run the tests with
     # `PYTHON_JULIACALL_HANDLE_SIGNALS=yes python3 -X faulthandler -m pytest -p no:faulthandler -s --nbval --cov=pysrc ./pytest/`
     # in order to recover a bit more information from the segfault.
-    jl.seval(
+    jl.jl_eval(
         """
         using PythonCall, Test
         let
@@ -146,31 +136,28 @@ def test_julia_gc():
             end
         end
         GC.gc()
+        @test !isempty(PythonCall.GC.QUEUE.items)
+        PythonCall.GC.gc()
         @test isempty(PythonCall.GC.QUEUE.items)
         """
     )
 
 
-@pytest.mark.parametrize(
-    ["yld", "raw"], [(yld, raw) for yld in [False, True] for raw in [False, True]]
-)
-def test_call_nogil(yld, raw):
-    """Tests that we can execute Julia code in parallel by releasing the GIL."""
+@pytest.mark.parametrize("yld", [True, False])
+def test_parallel_call(yld):
+    """Tests that ordinary calls execute Julia code in parallel."""
     from concurrent.futures import ThreadPoolExecutor, wait
     from time import time
     from juliacall import Main as jl
 
-    # julia implementation of sleep which unlocks the GIL
+    # Julia implementations of sleep which do and do not yield.
     if yld:
         # use sleep, which yields
         jsleep = jl.sleep
     else:
         # use Libc.systemsleep which does not yield
         jsleep = jl.Libc.systemsleep
-    if raw:
-        # test RawValue instead of AnyValue
-        jsleep = jsleep._jl_raw()
-    jsleep = jsleep._jl_call_nogil
+    assert not hasattr(jsleep, "jl_call_nogil")
     jyield = getattr(jl, "yield")
     # precompile
     jsleep(0.01)
@@ -201,8 +188,58 @@ def test_call_nogil(yld, raw):
     assert 0.9 < t2 < 1.5
 
 
-def test_ipython_output_nogil():
-    """Tests that Julia output under the IPython extension is safe while the GIL is unlocked."""
+def test_concurrent_callback_roundtrips():
+    """Python threads can yield in Julia and repeatedly call back into Python."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, get_ident
+    from juliacall import Main as jl
+
+    # Each worker crosses Python -> Julia -> Python -> Julia repeatedly. Checking
+    # the OS thread in the Python callback catches restoring another worker's
+    # borrowed thread state, while the start barrier makes state races likely on
+    # both GIL and free-threaded builds without assuming how Julia schedules them.
+    jl.jl_eval(
+        """
+        function _callback_roundtrip(callback, python_tid, start)
+            total = 0
+            for value in start:(start + 19)
+                yield()
+                @assert !PythonCall.C.has_tstate()
+                total += pyconvert(Int, callback(python_tid, value))
+            end
+            return total
+        end
+        """
+    )
+
+    def callback(expected_tid, value):
+        assert get_ident() == expected_tid
+        return 2 * int(jl.identity(value))
+
+    # Compile every Julia/Python/Julia path before entering Julia concurrently from
+    # foreign Python threads. This keeps the test focused on runtime state handoff.
+    warmup_start = 100
+    assert jl._callback_roundtrip(callback, get_ident(), warmup_start) == 2 * sum(
+        range(warmup_start, warmup_start + 20)
+    )
+
+    participants = 2
+    start_barrier = Barrier(participants)
+
+    def worker(start):
+        python_tid = get_ident()
+        start_barrier.wait()
+        return jl._callback_roundtrip(callback, python_tid, start)
+
+    with ThreadPoolExecutor(participants) as pool:
+        results = list(pool.map(worker, range(participants)))
+
+    for start, total in enumerate(results):
+        assert total == 2 * sum(range(start, start + 20))
+
+
+def test_ipython_output():
+    """Check that the IPython extension forwards Julia output."""
     import subprocess
     import sys
 
@@ -221,7 +258,7 @@ class KernelShell(InteractiveShell):
     pass
 juliacall.ipython.load_ipython_extension(KernelShell.instance())
 try:
-    jl.seval('() -> (println("hello"); sleep(0.1))')._jl_call_nogil()
+    jl.jl_eval('() -> (println("hello"); sleep(0.1))')()
     PythonCall._ipython._flush_stdio()
 finally:
     err.write(sys.stderr.getvalue())
@@ -234,27 +271,27 @@ out.write(sys.stdout.getvalue())
     assert result.stdout == "hello\n"
 
 
-def test_seval_nogil():
-    """Tests that seval(..., nogil=True) evaluates code with the GIL released."""
+def test_parallel_jl_eval():
+    """Check concurrent evaluation and recovery after a Julia error."""
     from concurrent.futures import ThreadPoolExecutor
     from time import time
     from juliacall import Main as jl, JuliaError
 
-    assert jl.seval("1 + 1", nogil=True) == 2
+    assert jl.jl_eval("1 + 1").jl_to_py() == 2
     # precompile
-    jl.seval("Libc.systemsleep(0.01)", nogil=True)
+    jl.jl_eval("Libc.systemsleep(0.01)")
     # the two sleeps only overlap if the GIL is released while they run
     pool = ThreadPoolExecutor(2)
     t0 = time()
-    fs = [pool.submit(jl.seval, "Libc.systemsleep(1)", nogil=True) for _ in range(2)]
+    fs = [pool.submit(jl.jl_eval, "Libc.systemsleep(1)") for _ in range(2)]
     for f in fs:
         f.result()
     t1 = time() - t0
     assert 0.9 < t1 < 1.5
     # errors propagate and the GIL is locked again afterwards
     with pytest.raises(JuliaError):
-        jl.seval('error("boom")', nogil=True)
-    assert jl.seval("2 + 2", nogil=True) == 4
+        jl.jl_eval('error("boom")')
+    assert jl.jl_eval("2 + 2").jl_to_py() == 4
 
 
 @pytest.mark.parametrize("mode,value", [("existing", 2), ("strict", 3)])
@@ -265,7 +302,7 @@ def test_compiled_modules_option(mode, value):
 
     from juliacall import Main as jl
 
-    if jl.seval("VERSION < v\"1.11\""):
+    if jl.jl_eval("VERSION < v\"1.11\"").jl_to_py():
         pytest.skip("--compiled-modules=existing/strict requires Julia 1.11")
     # the parent process has loaded PythonCall, so its cache files exist for the
     # same flags (the child inherits PYTHON_JULIACALL_*) and it can load them without compiling
@@ -276,7 +313,7 @@ def test_compiled_modules_option(mode, value):
             sys.executable,
             "-c",
             "from juliacall import Main as jl;"
-            " print(jl.seval('Base.JLOptions().use_compiled_modules'), end='')",
+            " print(jl.jl_eval('Base.JLOptions().use_compiled_modules'), end='')",
         ],
         env=env,
         capture_output=True,

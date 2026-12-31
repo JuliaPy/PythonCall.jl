@@ -30,7 +30,7 @@ from which all of Julia's functionality is available:
 jl.println("Hello from Julia!")
 # Hello from Julia!
 x = jl.rand(range(10), 3, 5)
-x._jl_display()
+x.jl_display()
 # 3×5 Matrix{Int64}:
 #  8  1  7  0  6
 #  9  2  1  4  0
@@ -44,7 +44,7 @@ In this example:
 - We called the `jl.println` function to print a message.
 - We called the `jl.rand` function to generate an array of random integers. Note that the
   first argument is `range(10)` which is converted to `0:9` in Julia.
-- We called its special `_jl_display()` to show it using Julia's display mechanism.
+- We called its special `jl_display()` to show it using Julia's display mechanism.
 - We called the `numpy.sum` function to sum each column of `x`. This automatically converted
   `x` to a NumPy array. (We could have done `jl.sum(x, dims=1)` too.)
 
@@ -127,7 +127,7 @@ be configured in two ways:
 | `-X juliacall-home=<dir>` | `PYTHON_JULIACALL_BINDIR=<dir>` | The directory containing the julia executable. |
 | `-X juliacall-check-bounds=<yes\|no\|auto>` | `PYTHON_JULIACALL_CHECK_BOUNDS=<yes\|no\|auto>` | Enable or disable bounds checking. |
 | `-X juliacall-compile=<yes\|no\|all\|min>` | `PYTHON_JULIACALL_COMPILE=<yes\|no\|all\|min>` | Enable or disable JIT compilation. |
-| `-X juliacall-compiled-modules=<yes\|no>` | `PYTHON_JULIACALL_COMPILED_MODULES=<yes\|no>` | Enable or disable incrementally compiling modules. |
+| `-X juliacall-compiled-modules=<yes\|no\|existing\|strict>` | `PYTHON_JULIACALL_COMPILED_MODULES=<yes\|no\|existing\|strict>` | Enable or disable incrementally compiling modules (`existing`, `strict`: Julia 1.11+). |
 | `-X juliacall-depwarn=<yes\|no\|error>` | `PYTHON_JULIACALL_DEPWARN=<yes\|no\|error>` | Enable or disable deprecation warnings. |
 | `-X juliacall-handle-signals=<yes\|no>` | `PYTHON_JULIACALL_HANDLE_SIGNALS=<yes\|no>` | Enable or disable Julia signal handling. |
 | `-X juliacall-inline=<yes\|no>` | `PYTHON_JULIACALL_INLINE=<yes\|no>` | Enable or disable inlining. |

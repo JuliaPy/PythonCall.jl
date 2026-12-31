@@ -236,3 +236,89 @@ def test_concurrent_callback_roundtrips():
 
     for start, total in enumerate(results):
         assert total == 2 * sum(range(start, start + 20))
+
+
+def test_ipython_output():
+    """Check that the IPython extension forwards Julia output."""
+    import subprocess
+    import sys
+
+    pytest.importorskip("IPython")
+    code = """
+import io, os, sys
+from IPython.core.interactiveshell import InteractiveShell
+from juliacall import Main as jl, PythonCall
+import juliacall.ipython
+# Julia redirects file descriptors 1 and 2, so keep copies to report through.
+out = os.fdopen(os.dup(1), "w")
+err = os.fdopen(os.dup(2), "w")
+# Like ipykernel, sys.stdout and sys.stderr are not file descriptors 1 and 2.
+sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+class KernelShell(InteractiveShell):
+    pass
+juliacall.ipython.load_ipython_extension(KernelShell.instance())
+try:
+    jl.jl_eval('() -> (println("hello"); sleep(0.1))')()
+    PythonCall._ipython._flush_stdio()
+finally:
+    err.write(sys.stderr.getvalue())
+out.write(sys.stdout.getvalue())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=180
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "hello\n"
+
+
+def test_parallel_jl_eval():
+    """Check concurrent evaluation and recovery after a Julia error."""
+    from concurrent.futures import ThreadPoolExecutor
+    from time import time
+    from juliacall import Main as jl, JuliaError
+
+    assert jl.jl_eval("1 + 1").jl_to_py() == 2
+    # precompile
+    jl.jl_eval("Libc.systemsleep(0.01)")
+    # the two sleeps only overlap if the GIL is released while they run
+    pool = ThreadPoolExecutor(2)
+    t0 = time()
+    fs = [pool.submit(jl.jl_eval, "Libc.systemsleep(1)") for _ in range(2)]
+    for f in fs:
+        f.result()
+    t1 = time() - t0
+    assert 0.9 < t1 < 1.5
+    # errors propagate and the GIL is locked again afterwards
+    with pytest.raises(JuliaError):
+        jl.jl_eval('error("boom")')
+    assert jl.jl_eval("2 + 2").jl_to_py() == 4
+
+
+@pytest.mark.parametrize("mode,value", [("existing", 2), ("strict", 3)])
+def test_compiled_modules_option(mode, value):
+    import os
+    import subprocess
+    import sys
+
+    from juliacall import Main as jl
+
+    if jl.jl_eval("VERSION < v\"1.11\"").jl_to_py():
+        pytest.skip("--compiled-modules=existing/strict requires Julia 1.11")
+    # the parent process has loaded PythonCall, so its cache files exist for the
+    # same flags (the child inherits PYTHON_JULIACALL_*) and it can load them without compiling
+    env = os.environ.copy()
+    env["PYTHON_JULIACALL_COMPILED_MODULES"] = mode
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from juliacall import Main as jl;"
+            " print(jl.jl_eval('Base.JLOptions().use_compiled_modules'), end='')",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(value)

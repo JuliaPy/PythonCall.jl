@@ -225,16 +225,16 @@ Python: [3, 4, 5, None, 1, 2]
 
 There are wrappers for other container types, such as [`PyDict`](@ref) and [`PySet`](@ref).
 
-The wrapper [`PyArray`](@ref) provides a Julia array view of any Python array, i.e. anything
-satisfying either the buffer protocol or the numpy array interface. This includes things
-like `bytes`, `bytearray`, `array.array` and `numpy.ndarray`:
+The wrapper [`PyArray`](@ref) provides a Julia array view of Python objects
+with supported buffer or NumPy array layouts. Examples include `bytes`,
+`bytearray`, `array.array` and NumPy arrays of native-endian numbers:
 
 ```julia-repl
 julia> x = pyimport("array").array("i", [3, 4, 5])
 Python: array('i', [3, 4, 5])
 
 julia> y = PyArray(x)
-3-element PyArray{Int32, 1, true, true, Int32}:
+3-element PyArray{Int32, 1, (:mutable, :linear, :contiguous)}:
  3
  4
  5

@@ -32,17 +32,37 @@ become sets. For example,
 `pytryconvert(Vector, d)` returns `nothing` for a Python dictionary `d`.
 To collect its keys, use `collect(pyconvert(PyIterable, d))`.
 
-Array and buffer protocols produce native arrays. Explicit `PyList`,
-`PyDict`, `PySet` and `PyArray` targets select Python-backed wrappers.
+Supported array and buffer layouts produce native Julia arrays. For example,
+NumPy `complex128` arrays become arrays of `ComplexF64` and object arrays
+become arrays of `Py`. Explicit `PyList`, `PyDict`, `PySet` and `PyArray`
+targets select Python-backed wrappers.
 Generic iterables and iterators remain lazy `PyIterable` wrappers.
 To consume an iterator explicitly, use `collect(pyconvert(PyIterable{Int}, it))`.
 
+The native array rule first constructs a `PyArray` and then copies its elements.
+For NumPy fixed-width strings and byte-swapped numbers, the layout is unsupported.
+An iterable array of these types falls back to `PyIterable{Any}` for an `Any` target.
+Both `pytryconvert(Array, x)` and `pytryconvert(PyArray, x)` return `nothing`.
+For one-dimensional arrays, you can collect strings or bytes explicitly.
+For swapped numbers, ask NumPy for native byte order before converting.
+
+```julia
+np = pyimport("numpy")
+u = np.array(["a", "bc"]; dtype="U3")
+b = np.array(pylist([b"a", b"bc"]); dtype="S3")
+x = np.array([1, 2]; dtype=np.dtype("int32").newbyteorder("S"))
+collect(pyconvert(PyIterable{String}, u))          # ["a", "bc"]
+collect(pyconvert(PyIterable{Vector{UInt8}}, b))   # two byte vectors
+pyconvert(Array, x.astype("int32"))                 # Int32[1, 2]
+```
+
 Native vector and set element types are inferred using Julia's `Base.promote_typejoin`,
 without converting the individual values to a promoted numeric type.
-Dictionary keys and values are inferred independently. Empty unconstrained
-containers use `Any`. Explicit element types are honored; abstract bounds,
-such as `Vector{<:Real}`, constrain each recursive conversion and the inferred
-element type.
+Dictionary keys and values are inferred independently. Keys and set elements
+that compare equal under Julia's `isequal` can merge during conversion.
+Empty unconstrained containers use `Any`. Explicit element types are honored.
+Abstract bounds such as `Vector{<:Real}` constrain each recursive conversion
+and the inferred element type.
 
 Eager conversion raises an error if a rule encounters the same Python object
 and target again on the active conversion path. This also applies to
@@ -160,9 +180,10 @@ override its generic protocol rules.
 ### Lazy resolution and diagnostics
 
 Source names in rules and preferences use `"module:name"`, where `name` is an
-attribute path (possibly dotted) looked up on the loaded module. It need not
-match the type's `__module__` or `__qualname__`: a public re-export such as
-`"mypackage:PublicType"` works even if the type is defined in an internal module.
+attribute path (possibly dotted) starting at `sys.modules[module]`. The resolved
+type and its subclasses match. For example, `"mypackage:PublicType"` works for
+a public re-export of a type defined in an internal module. A private class
+with the same `__module__` and `__qualname__` as that type does not match.
 A bare name abbreviates a built-in: `"list"` means `"builtins:list"`, so
 `prefer=("list" => PyList,)` opts into list wrappers. Aliases resolving to the
 same Python type share source ordering; their rules retain creation order.
@@ -172,18 +193,17 @@ objects' types. This happens during type lookup, after ordinary string
 normalization: `"None"` means `"builtins:None"`, just as `"Ellipsis"` means
 `"builtins:Ellipsis"`. For example,
 `pyconvert(Any, x; prefer=("None" => Missing,))` converts Python None to missing.
-Ellipsis, NotImplemented and pandas NaT also have destination-scoped conversions
-to `Nothing` and `Missing`, so preferences such as `"Ellipsis" => Nothing`
-can select those representations explicitly.
+Ellipsis and NotImplemented default to `Py` and also support `Nothing` and
+`Missing`. Pandas NA and NaT default to `missing` and also support `Nothing`.
+Preferences such as `"Ellipsis" => Nothing` can select these representations explicitly.
 Other non-type source attributes are rejected; these five singleton locations
 are explicit exceptions. Looking up a pandas singleton never imports pandas.
 
 Optional modules are never imported merely to resolve rules or preferences.
-Pending rules enter the global order when their module is available in
-`sys.modules` and the named type can be resolved. Each cache miss checks
-pending names, including public re-exports from other modules. Cache hits
-reuse the existing selection until a rule changes or a miss resolves a
-pending name. Removing the last rule for a source stops its resolution.
+If the module or attribute is missing, the rule stays pending. Each cache miss
+checks pending names again. Once resolved, the rule retains the type identity.
+Cache hits reuse the existing selection until a rule changes or a miss resolves
+a pending name. Removing the last rule for a source stops its resolution.
 Modules should define their relevant types and complete ABC registrations
 before conversion begins. Arbitrary later `ABC.register()` mutations are
 unsupported. Cached Python type identities retain owning references.

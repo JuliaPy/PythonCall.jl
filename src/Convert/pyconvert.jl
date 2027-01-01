@@ -109,8 +109,9 @@ end
     pyconvert_add_rule(source, T, f; scope=T) -> id
 
 Register a new rule. Source names use `"module:name"` (or just `"name"` for
-builtins). Resolution lazily looks up attributes, including dotted paths, in
-loaded modules; names need not match the type's __module__ or __qualname__.
+builtins). Resolution lazily follows the attribute path from `sys.modules[module]`.
+The rule matches the resolved Python type and its subclasses. A type's
+`__module__` and `__qualname__` do not participate in lookup.
 A rule must have T <: scope. Only request arms within scope are intersected
 with T. Py is reserved for identity and fallback. Own the source for scope=Any,
 or own the destination scope. Rules return nothing to decline, a value to succeed,
@@ -223,7 +224,6 @@ function pyconvert_tryconvert(::Type{T}, x) where T
     end
 end
 
-pyconvert_typename(t::Py) = "$(pygetattr(t, "__module__", "<unknown>")):$(pygetattr(t, "__qualname__", "<unknown>"))"
 function pyconvert_protocol(name, t::Py)
     name == "<buffer>" && return C.PyType_CheckBuffer(t)
     name == "<array>" && return pyhasattr(t, "__array__")
@@ -247,22 +247,12 @@ function pyconvert_resolve(name::String)
     pyisinstance(m, pybuiltins.type) || throw(ArgumentError("$name is not a Python type"))
     m
 end
-function pyconvert_prepare(registry, encountered)
+function pyconvert_prepare(registry)
     sources = registry.sources
     pending = registry.pending
     for (i, s) in enumerate(sources)
         s.name in pending || continue
         t = pyconvert_resolve(s.name)
-        # Types made with exec need not be exported by their named module.
-        # Resolve registered real ancestors by identity, without using MRO order.
-        if pyisnull(t)
-            for base in encountered.__mro__
-                if pyconvert_typename(base) == s.name
-                    t = base
-                    break
-                end
-            end
-        end
         pyisnull(t) && continue
         if sources === registry.sources
             sources = copy(sources)
@@ -453,7 +443,7 @@ function pyconvert_miss(snapshot, ctx, R, tptr)
     while true
         # Python attribute access and subclass checks may call back into Julia.
         # Build outside the lock, then retry if the registry changed meanwhile.
-        registry = pyconvert_prepare(snapshot.registry, t)
+        registry = pyconvert_prepare(snapshot.registry)
         selection = pyconvert_select(registry, ctx, R, t)
         lock(PYCONVERT_LOCK)
         try
@@ -543,7 +533,7 @@ pytryconvert(::Type{T}, x; prefer=()) where T = pytryconvert(PyConvertContext(;p
 function pyconvert_inspect_registry(R, t)
     snapshot = pyconvert_snapshot()
     hit = pyconvert_lookup(snapshot, PYCONVERT_DEFAULT_CONTEXT, R, getptr(t))
-    hit === nothing ? pyconvert_prepare(snapshot.registry, t) : snapshot.registry
+    hit === nothing ? pyconvert_prepare(snapshot.registry) : snapshot.registry
 end
 
 """Inspect source-matching rules in global order, including destination eligibility."""

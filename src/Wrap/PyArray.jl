@@ -225,7 +225,9 @@ pyarray_typestrdescr_to_type(ts::String, descr::Py) = begin
         sz = parse(Int, ts[3:end])
         return Utils.StaticString{UInt32,sz}
     elseif etc == 'O'
-        return UnsafePyObject
+        (length(ts) == 2 || parse(Int, ts[3:end]) == sizeof(C.PyPtr)) ||
+            pyarray_unsupported("object pointer of this size not supported: $ts")
+        return C.PyPtr
     elseif etc == 'V'
         pyisnull(descr) && pyarray_unsupported("not supported: void dtype with null descr")
         sz = parse(Int, ts[3:end])
@@ -445,7 +447,7 @@ function pyarray_get_R(src::PyArraySource_ArrayStruct)
         pyarray_unsupported("datetime not supported")
     elseif kind == 79  # O = object
         if size == sizeof(C.PyPtr)
-            return UnsafePyObject
+            return C.PyPtr
         else
             pyarray_unsupported("object pointer of this size not supported: $size")
         end
@@ -536,6 +538,8 @@ const PYARRAY_BUFFERFORMAT_TO_TYPE = let c = Utils.islittleendian() ? '<' : '>'
         "e" => Float16,
         "f" => Cfloat,
         "d" => Cdouble,
+        "Zf" => ComplexF32,
+        "Zd" => ComplexF64,
         "$(c)b" => Cchar,
         "$(c)B" => Cuchar,
         "$(c)h" => Cshort,
@@ -549,6 +553,8 @@ const PYARRAY_BUFFERFORMAT_TO_TYPE = let c = Utils.islittleendian() ? '<' : '>'
         "$(c)e" => Float16,
         "$(c)f" => Cfloat,
         "$(c)d" => Cdouble,
+        "$(c)Zf" => ComplexF32,
+        "$(c)Zd" => ComplexF64,
         "?" => Bool,
         "P" => Ptr{Cvoid},
         "O" => C.PyPtr,
@@ -633,7 +639,7 @@ end
 @propagate_inbounds function pyarray_getindex(x::PyArray{T}, i...) where {T}
     @boundscheck checkbounds(x, i...)
     R = pyarray_get_R(T)
-    pyarray_load(T, Ptr{R}(x.ptr + pyarray_offset(x, i...)))
+    Base.GC.@preserve x pyarray_load(T, Ptr{R}(x.ptr + pyarray_offset(x, i...)))
 end
 
 @propagate_inbounds Base.setindex!(x::PyArray{T,N}, v, i::Vararg{Int,N}) where {T,N} =
@@ -644,7 +650,7 @@ end
     (:mutable in F) || error("array is immutable")
     @boundscheck checkbounds(x, i...)
     R = pyarray_get_R(T)
-    pyarray_store!(T, Ptr{R}(x.ptr + pyarray_offset(x, i...)), convert(T, v)::T)
+    Base.GC.@preserve x pyarray_store!(T, Ptr{R}(x.ptr + pyarray_offset(x, i...)), convert(T, v)::T)
     x
 end
 
@@ -692,9 +698,12 @@ function pyarray_store!(::Type{T}, p::Ptr{R}, x::T) where {R,T}
     if R == T
         unsafe_store!(p, x)
     elseif R == C.PyPtr
-        @autopy x begin
-            decref(unsafe_load(p).ptr)
-            unsafe_store!(p, getptr(incref(x_)))
+        @pyregion begin
+            # Publish the new reference before releasing the old one, whose
+            # finalizer may inspect the array. The two objects may be identical.
+            old = unsafe_load(p)
+            unsafe_store!(p, getptr(incref(x)))
+            old == C_NULL || decref(old)
         end
     else
         unsafe_store!(p, convert(R, x))
@@ -733,7 +742,7 @@ end
         T == Float64 ||
         T == Complex{Float16} ||
         T == Complex{Float32} ||
-        T == Complex{Float16}
+        T == Complex{Float64}
     )
         T
     elseif isconcretetype(T) &&

@@ -319,25 +319,20 @@ end
 end
 
 @testitem "pyconvert_add_rule (#364)" begin
-    id = string(rand(UInt128), base = 16)
-    pyexec(
-        """
- class Hello_364_$id:
-     pass
- """,
-        @__MODULE__
-    )
-    x = pyeval("Hello_364_$id()", @__MODULE__)
-    @test pyconvert(Any, x) === x # This test has a side effect of influencing the rules cache
-    t = pytype(x)
-    PythonCall.pyconvert_add_rule(
-        "$(t.__module__):$(t.__qualname__)",
-        String,
-        (_, _) -> "Hello!!",
-        ; scope=Any,
-    )
-    @test pyconvert(String, x) == "Hello!!"
-    @test pyconvert(Any, x) == "Hello!!" # Broken before PR #365
+    modules = pyimport("sys").modules
+    ns = pyimport("types").ModuleType("convert_cache_test")
+    pyexec("class Hello: pass", ns.__dict__)
+    modules["convert_cache_test"] = ns
+    x = ns.Hello()
+    @test pyconvert(Any, x) === x # Populate the cache before registering the rule.
+    id = pyconvert_add_rule("convert_cache_test:Hello", String, (_, _) -> "Hello!!"; scope=Any)
+    try
+        @test pyconvert(String, x) == "Hello!!"
+        @test pyconvert(Any, x) == "Hello!!" # Broken before PR #365
+    finally
+        pyconvert_remove_rule(id)
+        modules.pop("convert_cache_test")
+    end
 end
 
 @testitem "collection protocols and lazy iterables" begin
@@ -670,6 +665,144 @@ end
     @test pyconvert(ctx,Vector,pylist([pylist([1])]))[1] isa PyList
     @test pyconvert(Any,pylist([1]);prefer=("builtins:list"=>Int8,)) == [1]
     @test pyconvert(Any,pylist([1]);prefer=("builtins:list"=>PyList,"builtins:list"=>Vector)) isa PyList
+end
+
+@testitem "element inference across container protocols" begin
+    collections = pyimport("collections")
+    for (values, T) in (
+        (Any[], Any),
+        ([true, false], Bool),
+        ([1, 2], Int),
+        ([1.0, 2.5], Float64),
+        (["one", "two"], String),
+        (Any[1, big(2)^200], Signed),
+        (Any[1, 2.5], Real),
+        (Any[1, nothing], Union{Int,Nothing}),
+        (Any[1, "two"], Any),
+        (ComplexF64[1+2im, 3im], ComplexF64),
+        (Any[1, 1.0+2.0im], Number),
+    )
+        items = [x isa Complex ? pycomplex(real(x), imag(x)) : x for x in values]
+        xs = pylist(items)
+        for seq in (xs, collections.deque(xs), pytuple(xs))
+            v = pyconvert(Vector, seq)
+            @test v isa Vector{T}
+            @test isequal(v, values)
+            @test isequal(pyconvert(Tuple, seq), Tuple(values))
+        end
+        for s in (pyset(xs), pybuiltins.frozenset(xs))
+            result = pyconvert(Any, s)
+            @test result isa Set{T}
+            @test isequal(result, Set(values))
+        end
+        d = pydict([i => x for (i, x) in enumerate(items)])
+        K = isempty(values) ? Any : Int
+        for mapping in (d, collections.UserDict(d))
+            result = pyconvert(Any, mapping)
+            @test result isa Dict{K,T}
+            @test isequal(result, Dict(enumerate(values)))
+        end
+        @test pyconvert(Any, d.keys()) isa Set{K}
+        @test pyconvert(Any, pydict([x => i for (i, x) in enumerate(items)])) isa Dict{T,K}
+    end
+end
+
+@testitem "NumPy arrays and buffers" begin
+    if pyis(pyimport("importlib.util").find_spec("numpy"), pybuiltins.None)
+        @test_skip false
+    else
+        np = pyimport("numpy")
+        for (dtype, T) in (
+            ("bool", Bool),
+            ("int8", Int8), ("int16", Int16), ("int32", Int32), ("int64", Int64),
+            ("uint8", UInt8), ("uint16", UInt16), ("uint32", UInt32), ("uint64", UInt64),
+            ("float16", Float16), ("float32", Float32), ("float64", Float64),
+            ("complex64", ComplexF32), ("complex128", ComplexF64),
+        )
+            values = if T <: Complex
+                [1+2im, 3-4im, 5im, 6+0im]
+            elseif T == Bool
+                [true, false, false, true]
+            else
+                [1, 2, 3, 4]
+            end
+            xs = pylist([x isa Complex ? pycomplex(real(x), imag(x)) : x for x in values])
+            a = np.array(xs; dtype).reshape(2, 2)
+            expected = T[values[1] values[2]; values[3] values[4]]
+            for (x, want) in (
+                (a, expected),
+                (np.asfortranarray(a), expected),
+                (a[pyslice(nothing, nothing, -1)], reverse(expected; dims=1)),
+                (pybuiltins.memoryview(a), expected),
+            )
+                result = pyconvert(Any, x)
+                @test result isa Matrix{T}
+                @test result == want
+                view = pyconvert(PyArray, x)
+                @test view isa PyArray{T,2}
+                @test view == want
+            end
+            @test pyconvert(Any, np.empty((0, 2); dtype)) isa Matrix{T}
+            @test pyconvert(Any, a.reshape(4)) isa Vector{T}
+            @test pyconvert(Any, a.reshape(1, 2, 2)) isa Array{T,3}
+        end
+        @test pyconvert(Any, np.array(2; dtype="int32")) isa Array{Int32,0}
+
+        unicode = np.array(["a", "bc"]; dtype="U3")
+        bytes = np.array(pylist([b"a", b"bc"]); dtype="S3")
+        swapped = np.array([1, 2]; dtype=np.dtype("int32").newbyteorder("S"))
+        for x in (unicode, bytes, swapped)
+            @test pyconvert(Any, x) isa PyIterable{Any}
+            @test pytryconvert(Array, x) === nothing
+            @test pytryconvert(PyArray, x) === nothing
+        end
+        @test collect(pyconvert(PyIterable{String}, unicode)) == ["a", "bc"]
+        @test collect(pyconvert(PyIterable{Vector{UInt8}}, bytes)) == [b"a", b"bc"]
+        @test pyconvert(Array, swapped.astype("int32")) == Int32[1, 2]
+    end
+end
+
+@testitem "object arrays and shared references" begin
+    if pyis(pyimport("importlib.util").find_spec("numpy"), pybuiltins.None)
+        @test_skip false
+    else
+        np = pyimport("numpy")
+        item = pylist([1])
+        a = np.array(pylist([item, "text", nothing]); dtype="object")
+        # Exercise the interface independently of NumPy's preferred array struct.
+        ns = pyimport("types").ModuleType("object_array_test")
+        ns.a = a
+        pyexec("class Proxy: __array_interface__ = a.__array_interface__", ns.__dict__)
+        proxy = ns.Proxy()
+        for x in (a, proxy, pybuiltins.memoryview(a))
+            view = pyconvert(PyArray, x)
+            @test view isa PyArray{Py,1}
+            native = pyconvert(Any, x)
+            @test native isa Vector{Py}
+            @test pyis(native[1], item)
+            @test pyis(native[3], pybuiltins.None)
+            view[1] = view[1]
+            @test pyis(a[0], item)
+            view[1] = pystr("replacement")
+            @test pyconvert(String, a[0]) == "replacement"
+            @test pyis(native[1], item)
+            view[1] = item
+        end
+    end
+end
+
+@testitem "pandas object and string series" begin
+    if pyis(pyimport("importlib.util").find_spec("pandas"), pybuiltins.None)
+        @test_skip false
+    else
+        pd = pyimport("pandas")
+        for dtype in ("object", "string")
+            series = pd.Series(pylist(["a", "bc"]); dtype)
+            result = pyconvert(Any, series)
+            @test result isa Vector{Py}
+            @test pyconvert.(String, result) == ["a", "bc"]
+        end
+    end
 end
 
 @testitem "scopes with parametric bounds and union normalization" begin
@@ -1038,6 +1171,39 @@ end
     finally
         pyconvert_remove_rule(id)
         pyimport("sys").modules.pop("convert_late_test",nothing)
+    end
+end
+
+@testitem "source names require a type reachable through sys.modules" begin
+    modules = pyimport("sys").modules
+    name = "convert_private_test"
+    source = "$name:Item"
+    function private_module()
+        ns = pyimport("types").ModuleType(name)
+        pyexec("class Item: pass\nclass Child(Item): pass", ns.__dict__)
+        ns
+    end
+    a, b = private_module(), private_module()
+    @test !pyis(a.Item, b.Item)
+    @test !pycontains(modules, name)
+    id = pyconvert_add_rule(source, String, (_, _) -> "item"; scope=Any)
+    try
+        for x in (a.Item(), b.Item(), a.Child())
+            @test all(r -> r.id != id, pyconvert_rules(String, x))
+            @test pytryconvert(String, x) === nothing
+        end
+        @test source in PythonCall.Convert.pyconvert_snapshot().registry.pending
+        modules[name] = pyimport("types").ModuleType(name)
+        @test pytryconvert(String, b.Child()) === nothing
+        modules[name].Item = b.Item
+        @test pyconvert(Any, b.Item()) == "item"
+        @test pyconvert(String, b.Child()) == "item"
+        @test pytryconvert(String, a.Item()) === nothing
+        @test pytryconvert(String, a.Child()) === nothing
+        @test pyconvert(Any, b.Child(); prefer=(source => Py,)) isa Py
+    finally
+        pyconvert_remove_rule(id)
+        modules.pop(name, nothing)
     end
 end
 

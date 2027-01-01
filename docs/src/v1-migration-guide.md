@@ -5,10 +5,15 @@ Use this guide to help with migrating code from v0.9 to v1.
 ## Conversion rules
 
 `pyconvert(Any, x)` now prefers native vectors for general sequences, dictionaries
-for mappings, sets for sets and arrays for array and buffer protocols.
+for mappings, sets for sets and arrays for supported array and buffer layouts.
 Tuples prefer `Tuple`. Generic iterators remain lazy `PyIterable`
 wrappers. Request `PyList`, `PyDict` or `PyArray` explicitly, or use source-specific
 preferences such as `prefer=("builtins:list" => PyList,)` to select wrappers.
+
+This also affects calls from JuliaCall. When a Python list, dict, set or supported
+NumPy array becomes a native Julia container, changing its entries in Julia
+leaves the original Python container unchanged. To share mutations, request
+`PyList`, `PyDict`, `PySet` or `PyArray` in the Julia function signature.
 
 The built-in rules no longer collect arbitrary iterables into vectors, tuples,
 sets or pairs. For example, `pyconvert(Vector, d)` now fails for a Python dictionary
@@ -34,6 +39,11 @@ With the default scope, a rule for `MyType` no longer participates in
 `pyconvert(Any, x)`. Each registration returns a unique ID; use
 `pyconvert_remove_rule(id)` or `pyconvert_replace_rule(id, source, T, f; scope=T)`
 to remove or update it.
+
+For a source such as `"mypackage:Outer.Item"`, make sure the class is reachable
+as `sys.modules["mypackage"].Outer.Item`. If you define a class with `pyexec`
+in a private namespace, expose it through a loaded module before using it
+as a rule source.
 
 Rules now return `nothing` to decline, a value to succeed, or `Some(value)` for
 explicit success. Replace `pyconvert_unconverted()` with `nothing` and

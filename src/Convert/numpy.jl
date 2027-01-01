@@ -73,7 +73,7 @@ end
 function pyconvert_rule_timedelta64(::Type{Nothing}, x::Py)
     d = C.PySimpleObject_GetValue(TimeDelta64, x)
     if isnan(d)
-        pyconvert_return(missing)
+        pyconvert_return(nothing)
     else
         pyconvert_unconverted()
     end
@@ -112,49 +112,49 @@ function init_numpy()
         rule = pyconvert_rule_numpysimplevalue{T,false}()
         saferule = pyconvert_rule_numpysimplevalue{T,true}()
 
-        pyconvert_add_rule(name, T, saferule, PYCONVERT_PRIORITY_ARRAY)
-        isuint && pyconvert_add_rule(name, UInt, sizeof(T) ≤ sizeof(UInt) ? saferule : rule)
-        isuint && pyconvert_add_rule(name, Int, sizeof(T) < sizeof(Int) ? saferule : rule)
+        pyconvert_add_leaf_rule(name, T, saferule; scope=Any)
+        isuint && pyconvert_add_leaf_rule(name, UInt, sizeof(T) ≤ sizeof(UInt) ? saferule : rule)
+        isuint && pyconvert_add_leaf_rule(name, Int, sizeof(T) < sizeof(Int) ? saferule : rule)
         isint &&
             !isuint &&
-            pyconvert_add_rule(name, Int, sizeof(T) ≤ sizeof(Int) ? saferule : rule)
-        isint && pyconvert_add_rule(name, Integer, rule)
-        isfloat && pyconvert_add_rule(name, Float64, saferule)
-        isreal && pyconvert_add_rule(name, Real, rule)
-        iscomplex && pyconvert_add_rule(name, ComplexF64, saferule)
-        iscomplex && pyconvert_add_rule(name, Complex, rule)
-        isnumber && pyconvert_add_rule(name, Number, rule)
+            pyconvert_add_leaf_rule(name, Int, sizeof(T) ≤ sizeof(Int) ? saferule : rule)
+        isint && pyconvert_add_leaf_rule(name, Integer, rule)
+        isfloat && pyconvert_add_leaf_rule(name, Float64, saferule)
+        isreal && pyconvert_add_leaf_rule(name, Real, rule)
+        iscomplex && pyconvert_add_leaf_rule(name, ComplexF64, saferule)
+        iscomplex && pyconvert_add_leaf_rule(name, Complex, rule)
+        isnumber && pyconvert_add_leaf_rule(name, Number, rule)
     end
 
     # datetime64
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule(
         "numpy:datetime64",
         DateTime64,
         pyconvert_rule_datetime64,
-        PYCONVERT_PRIORITY_ARRAY,
+        ; scope=Any,
     )
-    pyconvert_add_rule("numpy:datetime64", InlineDateTime64, pyconvert_rule_datetime64)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("numpy:datetime64", InlineDateTime64, pyconvert_rule_datetime64)
+    pyconvert_add_leaf_rule(
         "numpy:datetime64",
         NumpyDates.DatesInstant,
         pyconvert_rule_datetime64,
     )
-    pyconvert_add_rule("numpy:datetime64", Missing, pyconvert_rule_datetime64)
-    pyconvert_add_rule("numpy:datetime64", Nothing, pyconvert_rule_datetime64)
+    pyconvert_add_leaf_rule("numpy:datetime64", Missing, pyconvert_rule_datetime64)
+    pyconvert_add_leaf_rule("numpy:datetime64", Nothing, pyconvert_rule_datetime64)
 
     # timedelta64
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule(
         "numpy:timedelta64",
         TimeDelta64,
         pyconvert_rule_timedelta64,
-        PYCONVERT_PRIORITY_ARRAY,
+        ; scope=Any,
     )
-    pyconvert_add_rule("numpy:timedelta64", InlineTimeDelta64, pyconvert_rule_timedelta64)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("numpy:timedelta64", InlineTimeDelta64, pyconvert_rule_timedelta64)
+    pyconvert_add_leaf_rule(
         "numpy:timedelta64",
         NumpyDates.DatesPeriod,
         pyconvert_rule_timedelta64,
     )
-    pyconvert_add_rule("numpy:timedelta64", Missing, pyconvert_rule_timedelta64)
-    pyconvert_add_rule("numpy:timedelta64", Nothing, pyconvert_rule_timedelta64)
+    pyconvert_add_leaf_rule("numpy:timedelta64", Missing, pyconvert_rule_timedelta64)
+    pyconvert_add_leaf_rule("numpy:timedelta64", Nothing, pyconvert_rule_timedelta64)
 end

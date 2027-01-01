@@ -171,6 +171,14 @@ end
     S
 end
 
+@generated function _unwrap_unionall(::Type{T}) where {T}
+    R = T
+    while R isa UnionAll
+        R = R.body
+    end
+    R
+end
+
 @generated _type_lb(::Type{T}) where {T} = begin
     R = _unwrap_unionall(T)
     if R isa DataType
@@ -182,14 +190,6 @@ end
     else
         _type_ub(T)
     end
-end
-
-@generated function _unwrap_unionall(::Type{T}) where {T}
-    R = T
-    while R isa UnionAll
-        R = R.body
-    end
-    R
 end
 
 @generated _promote_type_bounded(::Type{S}, ::Type{T}, ::Type{B}) where {S,T,B} = begin

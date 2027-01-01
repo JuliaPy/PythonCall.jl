@@ -58,13 +58,20 @@ pyconvert_rule_bytes(::Type{Base.CodeUnits{UInt8,String}}, x::Py) =
 
 ### int
 
-pyconvert_rule_int(::Type{T}, x::Py) where {T<:Number} = @pyregion begin
+@inline function pyconvert_rule_int(::Type{T}, x::Py) where {T<:Number}
+    result = pyconvert_rule_int_raw(T, x)
+    result === PYCONVERT_FAILED ? nothing : pyconvert_return(pyconvert_unpack(result))
+end
+
+# The dispatcher can use the same numeric conversion without making a Some
+# escape the kernel's return boundary (notably Some{BigInt}).
+pyconvert_rule_int_raw(::Type{T}, x::Py) where {T<:Number} = @pyregion begin
     # First try to convert to Clonglong (or Culonglong if unsigned). Conversion rules
     # run outside their caller's region because user-defined rules may yield.
     v = T <: Unsigned ? C.PyLong_AsUnsignedLongLong(x) : C.PyLong_AsLongLong(x)
     if !iserrset_ambig(v)
         # success
-        return pyconvert_tryconvert(T, v)
+        return pyconvert_raw(pyconvert_tryconvert(T, v))
     elseif errmatches(pybuiltins.OverflowError)
         # overflows Clonglong or Culonglong
         errclear()
@@ -84,14 +91,14 @@ pyconvert_rule_int(::Type{T}, x::Py) where {T<:Number} = @pyregion begin
            typemin(typeof(v)) ≤ typemin(T) &&
            typemax(T) ≤ typemax(typeof(v))
             # definitely overflows S, give up now
-            return pyconvert_unconverted()
+            return PYCONVERT_FAILED
         else
             # try converting -> int -> str -> BigInt -> T
             x_int = pyint(x)
             x_str = pystr(String, x_int)
             unsafe_pydel(x_int)
             v = parse(BigInt, x_str)
-            return pyconvert_tryconvert(T, v)
+            return pyconvert_raw(pyconvert_tryconvert(T, v))
         end
     else
         # other error
@@ -194,73 +201,73 @@ function pyconvert_rule_fraction(::Type{T}, x::Py) where {T<:Number}
     pyconvert_tryconvert(T, @pyconvert(Rational{<:Integer}, x))
 end
 
+### arrays
+
+function pyconvert_rule_array(::Type{A}, x::Py) where {A<:AbstractArray}
+    r = PythonCall.Wrap.pyarray_make(PyArray, x)
+    if pyconvert_isunconverted(r)
+        return pyconvert_unconverted()
+    else
+        return pyconvert_tryconvert(A, pyconvert_result(PyArray, r))
+    end
+end
+
 ### collections
 
-# Vector
+# Vector and Set
 
-function _pyconvert_rule_iterable(ans::Vector{T0}, it::Py, ::Type{T1}) where {T0,T1}
+_pyconvert_join(A, B, bound) = typeintersect(Base.promote_typejoin(A, B), bound)
+
+function _pyconvert_rule_iterable(
+    ctx,
+    ::Type{C},
+    ans::Union{Vector{T0},Set{T0}},
+    it::Py,
+    ::Type{T1},
+) where {C,T0,T1}
     @label again
     x_ = unsafe_pynext(it)
     if pyisnull(x_)
         unsafe_pydel(it)
-        return pyconvert_return(ans)
+        return pyconvert_return(T0 === Union{} ? C{T1}() : ans)
     end
-    x = @pyconvert(T1, x_)
+    result = pytryconvert_raw(ctx, T1, x_)
+    result === PYCONVERT_FAILED && return nothing
+    x = pyconvert_unpack(result)::T1
     if x isa T0
         push!(ans, x)
         @goto again
     end
-    T2 = Utils._promote_type_bounded(T0, typeof(x), T1)
-    ans2 = Vector{T2}(ans)
+    T2 = _pyconvert_join(T0, typeof(x), T1)
+    ans2 = C{T2}(ans)
     push!(ans2, x)
-    return _pyconvert_rule_iterable(ans2, it, T1)
+    return _pyconvert_rule_iterable(ctx, C, ans2, it, T1)
 end
 
 function pyconvert_rule_iterable(
+    ctx::PyConvertContext,
     ::Type{R},
     x::Py,
     ::Type{Vector{T0}} = Utils._type_lb(R),
     ::Type{Vector{T1}} = Utils._type_ub(R),
 ) where {R<:Vector,T0,T1}
-    it = pyiter(x)
-    ans = Vector{T0}()
-    return _pyconvert_rule_iterable(ans, it, T1)
-end
-
-# Set
-
-function _pyconvert_rule_iterable(ans::Set{T0}, it::Py, ::Type{T1}) where {T0,T1}
-    @label again
-    x_ = unsafe_pynext(it)
-    if pyisnull(x_)
-        unsafe_pydel(it)
-        return pyconvert_return(ans)
-    end
-    x = @pyconvert(T1, x_)
-    if x isa T0
-        push!(ans, x)
-        @goto again
-    end
-    T2 = Utils._promote_type_bounded(T0, typeof(x), T1)
-    ans2 = Set{T2}(ans)
-    push!(ans2, x)
-    return _pyconvert_rule_iterable(ans2, it, T1)
+    return _pyconvert_rule_iterable(ctx, Vector, Vector{T0}(), pyiter(x), T1)
 end
 
 function pyconvert_rule_iterable(
+    ctx::PyConvertContext,
     ::Type{R},
     x::Py,
     ::Type{Set{T0}} = Utils._type_lb(R),
     ::Type{Set{T1}} = Utils._type_ub(R),
 ) where {R<:Set,T0,T1}
-    it = pyiter(x)
-    ans = Set{T0}()
-    return _pyconvert_rule_iterable(ans, it, T1)
+    return _pyconvert_rule_iterable(ctx, Set, Set{T0}(), pyiter(x), T1)
 end
 
 # Dict
 
 function _pyconvert_rule_mapping(
+    ctx::PyConvertContext,
     ans::Dict{K0,V0},
     x::Py,
     it::Py,
@@ -271,23 +278,31 @@ function _pyconvert_rule_mapping(
     k_ = unsafe_pynext(it)
     if pyisnull(k_)
         unsafe_pydel(it)
-        return pyconvert_return(ans)
+        isempty(ans) || return pyconvert_return(ans)
+        K = K0 === Union{} ? K1 : K0
+        V = V0 === Union{} ? V1 : V0
+        return pyconvert_return(Dict{K,V}())
     end
     v_ = pygetitem(x, k_)
-    k = @pyconvert(K1, k_)
-    v = @pyconvert(V1, v_)
+    kr = pytryconvert_raw(ctx, K1, k_)
+    kr === PYCONVERT_FAILED && return nothing
+    vr = pytryconvert_raw(ctx, V1, v_)
+    vr === PYCONVERT_FAILED && return nothing
+    k = pyconvert_unpack(kr)::K1
+    v = pyconvert_unpack(vr)::V1
     if k isa K0 && v isa V0
         push!(ans, k => v)
         @goto again
     end
-    K2 = Utils._promote_type_bounded(K0, typeof(k), K1)
-    V2 = Utils._promote_type_bounded(V0, typeof(v), V1)
+    K2 = _pyconvert_join(K0, typeof(k), K1)
+    V2 = _pyconvert_join(V0, typeof(v), V1)
     ans2 = Dict{K2,V2}(ans)
     push!(ans2, k => v)
-    return _pyconvert_rule_mapping(ans2, x, it, K1, V1)
+    return _pyconvert_rule_mapping(ctx, ans2, x, it, K1, V1)
 end
 
 function pyconvert_rule_mapping(
+    ctx::PyConvertContext,
     ::Type{R},
     x::Py,
     ::Type{Dict{K0,V0}} = Utils._type_lb(R),
@@ -295,12 +310,12 @@ function pyconvert_rule_mapping(
 ) where {R<:Dict,K0,V0,K1,V1}
     it = pyiter(x)
     ans = Dict{K0,V0}()
-    return _pyconvert_rule_mapping(ans, x, it, K1, V1)
+    return _pyconvert_rule_mapping(ctx, ans, x, it, K1, V1)
 end
 
 # Tuple
 
-function pyconvert_rule_iterable(::Type{T}, xs::Py) where {T<:Tuple}
+function pyconvert_rule_iterable(ctx::PyConvertContext, ::Type{T}, xs::Py) where {T<:Tuple}
     T isa DataType || return pyconvert_unconverted()
     if T != Tuple{} &&
        Tuple{T.parameters[end]} == Base.tuple_type_tail(Tuple{T.parameters[end]})
@@ -321,7 +336,7 @@ function pyconvert_rule_iterable(::Type{T}, xs::Py) where {T<:Tuple}
         else
             return pyconvert_unconverted()
         end
-        z = @pyconvert(t, x)
+        z = @pyconvert(ctx, t, x, return nothing)
         push!(zs, z)
     end
     return length(zs) < length(ts) ? pyconvert_unconverted() : pyconvert_return(T(zs))
@@ -331,13 +346,13 @@ for N = 0:16
     Ts = [Symbol("T", n) for n = 1:N]
     zs = [Symbol("z", n) for n = 1:N]
     # Tuple with N elements
-    @eval function pyconvert_rule_iterable(::Type{Tuple{$(Ts...)}}, xs::Py) where {$(Ts...)}
+    @eval function pyconvert_rule_iterable(ctx::PyConvertContext, ::Type{Tuple{$(Ts...)}}, xs::Py) where {$(Ts...)}
         xs = pytuple(xs)
         n = pylen(xs)
         n == $N || return pyconvert_unconverted()
         $(
             (
-                :($z = @pyconvert($T, pytuple_getitem(xs, $(i - 1)))) for
+                :($z = @pyconvert(ctx, $T, pytuple_getitem(xs, $(i - 1)), return nothing)) for
                 (i, T, z) in zip(1:N, Ts, zs)
             )...
         )
@@ -345,6 +360,7 @@ for N = 0:16
     end
     # Tuple with N elements plus Vararg
     @eval function pyconvert_rule_iterable(
+        ctx::PyConvertContext,
         ::Type{Tuple{$(Ts...),V,Vararg{V}}},
         xs::Py,
     ) where {$(Ts...),V}
@@ -353,13 +369,13 @@ for N = 0:16
         n ≥ $N || return pyconvert_unconverted()
         $(
             (
-                :($z = @pyconvert($T, pytuple_getitem(xs, $(i - 1)))) for
+                :($z = @pyconvert(ctx, $T, pytuple_getitem(xs, $(i - 1)), return nothing)) for
                 (i, T, z) in zip(1:N, Ts, zs)
             )...
         )
         vs = V[]
         for i = $(N + 1):n
-            v = @pyconvert(V, pytuple_getitem(xs, i - 1))
+            v = @pyconvert(ctx, V, pytuple_getitem(xs, i - 1), return nothing)
             push!(vs, v)
         end
         return pyconvert_return(($(zs...), vs...))
@@ -369,34 +385,15 @@ end
 # Pair
 
 function pyconvert_rule_iterable(
+    ctx::PyConvertContext,
     ::Type{R},
     x::Py,
     ::Type{Pair{K0,V0}} = Utils._type_lb(R),
     ::Type{Pair{K1,V1}} = Utils._type_ub(R),
 ) where {R<:Pair,K0,V0,K1,V1}
-    it = pyiter(x)
-    k_ = unsafe_pynext(it)
-    if pyisnull(k_)
-        unsafe_pydel(it)
-        unsafe_pydel(k_)
-        return pyconvert_unconverted()
-    end
-    k = @pyconvert(K1, k_)
-    v_ = unsafe_pynext(it)
-    if pyisnull(v_)
-        unsafe_pydel(it)
-        unsafe_pydel(v_)
-        return pyconvert_unconverted()
-    end
-    v = @pyconvert(V1, v_)
-    z_ = unsafe_pynext(it)
-    unsafe_pydel(it)
-    if pyisnull(z_)
-        unsafe_pydel(z_)
-    else
-        unsafe_pydel(z_)
-        return pyconvert_unconverted()
-    end
+    pylen(x) == 2 || return pyconvert_unconverted()
+    k = @pyconvert(ctx, K1, pytuple_getitem(x, 0), return nothing)
+    v = @pyconvert(ctx, V1, pytuple_getitem(x, 1), return nothing)
     K2 = Utils._promote_type_bounded(K0, typeof(k), K1)
     V2 = Utils._promote_type_bounded(V0, typeof(v), V1)
     return pyconvert_return(Pair{K2,V2}(k, v))
@@ -411,7 +408,7 @@ _nt_names_types(::Type{NamedTuple{names,types} where {names}}) where {types} =
     (nothing, types)
 _nt_names_types(::Type{NamedTuple{names,types}}) where {names,types} = (names, types)
 
-function pyconvert_rule_iterable(::Type{R}, x::Py) where {R<:NamedTuple}
+function pyconvert_rule_iterable(ctx::PyConvertContext, ::Type{R}, x::Py) where {R<:NamedTuple}
     # this is actually strict and only converts python named tuples (i.e. tuples with a
     # _fields attribute) where the field names match those from R (if specified).
     names_types = _nt_names_types(R)
@@ -423,7 +420,7 @@ function pyconvert_rule_iterable(::Type{R}, x::Py) where {R<:NamedTuple}
     unsafe_pydel(names2_)
     names === nothing || names === names2 || return pyconvert_unconverted()
     types2 = types === nothing ? NTuple{length(names2),Any} : types
-    vals = @pyconvert(types2, x)
+    vals = @pyconvert(ctx, types2, x, return nothing)
     length(vals) == length(names2) || return pyconvert_unconverted()
     types3 = types === nothing ? typeof(vals) : types
     return pyconvert_return(NamedTuple{names2,types3}(vals))

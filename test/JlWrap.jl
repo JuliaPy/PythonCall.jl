@@ -781,6 +781,8 @@ end
         y = pyjldict(x)
         y.update(pydict([(3, 3.0), (2, 2.0)]))
         @test x == Dict(1 => 2, 2 => 2, 3 => 3)
+        y.update(pylist([pylist([4, 5])]))
+        @test x[4] == 5
     end
 end
 

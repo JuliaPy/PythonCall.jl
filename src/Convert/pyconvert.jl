@@ -4,22 +4,19 @@ struct PyConvertRule
     type::Type
     scope::Type
     func::Function
+    check_cycles::Bool
 end
 
 # Source nodes retain their first registration position, including across replacement.
-mutable struct PyConvertSource
+struct PyConvertSource
     name::String
     type::Py
     index::Int
     priority::Int
 end
-const PYCONVERT_RULES = PyConvertRule[]
-const PYCONVERT_SOURCES = PyConvertSource[]
-const PYCONVERT_PENDING = Set{String}()
-const PYCONVERT_ORDER = PyConvertRule[]
+const PYCONVERT_LOCK = ReentrantLock()
+const PYCONVERT_SOURCE_INDICES = Dict("builtins:object" => 1)
 const PYCONVERT_NEXT_ID = Ref(0)
-const PYCONVERT_DIRTY = Ref(true)
-const PYCONVERT_MODULES = Set{String}()
 const PYCONVERT_PROTOCOLS = ("<arraystruct>", "<arrayinterface>", "<array>", "<buffer>")
 const PYCONVERT_SINGLETONS = (
     "builtins:None", "builtins:Ellipsis", "builtins:NotImplemented",
@@ -34,16 +31,78 @@ end
 PyConvertContext(; prefer=()) = PyConvertContext(map(p -> pyconvert_source_name(first(p)) => Val(last(p)), prefer))
 const PYCONVERT_DEFAULT_CONTEXT = PyConvertContext()
 
-function pyconvert_invalidate!()
-    empty!.(values(PYCONVERT_RULES_CACHE))
-    empty!(PYCONVERT_MODULES)
-    PYCONVERT_DIRTY[] = true
+struct PyConvertRegistry
+    rules::Vector{PyConvertRule}
+    sources::Vector{PyConvertSource}
+    pending::Set{String}
+    order::Vector{PyConvertRule}
+    dirty::Bool
 end
 
-function pyconvert_source!(name::String)
-    any(s -> s.name == name, PYCONVERT_SOURCES) && return
-    push!(PYCONVERT_SOURCES, PyConvertSource(name, PyNULL, length(PYCONVERT_SOURCES)+1, 0))
-    name in PYCONVERT_PROTOCOLS || push!(PYCONVERT_PENDING, name)
+mutable struct PyConvertSelection
+    const type::Py # Own a reference: cached pointers can never be recycled underneath us.
+    const rules::Vector{Function}
+    const firstfunc::Any
+    const firsttarget::Type
+end
+
+# Never mutate a published registry, cache or per-target dictionary. A hit
+# needs only one atomic load. Writers hold the lock only for Julia bookkeeping.
+const PyConvertCache = IdDict{Type,Dict{C.PyPtr,PyConvertSelection}}
+# A single reference fits in an atomic pointer even though the snapshot
+# contains multiple fields. Its contents are fixed after construction.
+mutable struct PyConvertSnapshot
+    const registry::PyConvertRegistry
+    const cache::PyConvertCache
+    const last_key::Type
+    const last_selection::Union{Nothing,PyConvertSelection}
+end
+mutable struct PyConvertState
+    @atomic snapshot::PyConvertSnapshot
+end
+const PYCONVERT_STATE = PyConvertState(PyConvertSnapshot(
+    PyConvertRegistry(PyConvertRule[], [PyConvertSource("builtins:object", PyNULL, 1, 0)],
+                      Set(["builtins:object"]), PyConvertRule[], true),
+    PyConvertCache(),
+    Union{},
+    nothing,
+))
+pyconvert_snapshot() = @atomic :acquire PYCONVERT_STATE.snapshot
+
+function pyconvert_publish!(registry, cache=PyConvertCache(), key=Union{}, selection=nothing)
+    @atomic :release PYCONVERT_STATE.snapshot = PyConvertSnapshot(registry, cache, key, selection)
+end
+
+function pyconvert_invalidate!()
+    lock(PYCONVERT_LOCK) do
+        reg = pyconvert_snapshot().registry
+        pyconvert_publish!(PyConvertRegistry(reg.rules, reg.sources, reg.pending, PyConvertRule[], true))
+    end
+end
+
+# Retain the first registration position, but release inactive source types
+# and stop resolving their names when their last rule disappears.
+function pyconvert_update!(rules)
+    previous = pyconvert_snapshot().registry
+    names = Set(r.source for r in rules)
+    push!(names, "builtins:object")
+    sources = filter(s -> s.name in names, previous.sources)
+    for s in sources
+        delete!(names, s.name)
+    end
+    for r in rules
+        r.source in names || continue
+        delete!(names, r.source)
+        index = get!(PYCONVERT_SOURCE_INDICES, r.source, length(PYCONVERT_SOURCE_INDICES)+1)
+        push!(sources, PyConvertSource(r.source, PyNULL, index, 0))
+    end
+    pending = Set{String}(s.name for s in sources if pyisnull(s.type) && !(s.name in PYCONVERT_PROTOCOLS))
+    pyconvert_publish!(PyConvertRegistry(rules, sources, pending, PyConvertRule[], true))
+end
+
+function pyconvert_validate_rule(T, scope)
+    T <: scope || throw(ArgumentError("rule output $T must be a subtype of scope $scope"))
+    T !== Any && Py <: T && throw(ArgumentError("Py is reserved for identity conversion and fallback"))
 end
 
 """
@@ -52,39 +111,57 @@ end
 Register a new rule. Source names use `"module:name"` (or just `"name"` for
 builtins). Resolution lazily looks up attributes, including dotted paths, in
 loaded modules; names need not match the type's __module__ or __qualname__.
-A rule is eligible when its output intersects the requested type R and R is a
-subtype of scope (or a normalized union arm is). Own the source for scope=Any,
+A rule must have T <: scope. Only request arms within scope are intersected
+with T. Py is reserved for identity and fallback. Own the source for scope=Any,
 or own the destination scope. Rules return nothing to decline, a value to succeed,
 or Some(value) to explicitly succeed (required for a successful nothing/Some).
 Functions may accept `(ctx, T, x)` or `(T, x)`; the former is preferred.
 """
 function pyconvert_add_rule(source::String, T::Type, f::Function; scope::Type=T)
+    pyconvert_register(source, T, f, scope; check_cycles=true)
+end
+
+# Only built-in rules known to terminate without following object references
+# can opt out. User rules, including replacements, are guarded by default.
+function pyconvert_add_leaf_rule(source::String, T::Type, f::Function; scope::Type=T)
+    pyconvert_register(source, T, f, scope; check_cycles=false)
+end
+
+function pyconvert_register(source, T, f, scope; check_cycles::Bool)
+    pyconvert_validate_rule(T, scope)
     source = pyconvert_source_name(source)
-    pyconvert_source!(source)
-    id = (PYCONVERT_NEXT_ID[] += 1)
-    push!(PYCONVERT_RULES, PyConvertRule(id, source, T, scope, f))
-    pyconvert_invalidate!()
-    id
+    lock(PYCONVERT_LOCK) do
+        id = (PYCONVERT_NEXT_ID[] += 1)
+        rules = copy(pyconvert_snapshot().registry.rules)
+        push!(rules, PyConvertRule(id, source, T, scope, f, check_cycles))
+        pyconvert_update!(rules)
+        id
+    end
 end
 
 """Remove a conversion rule by ID. Unknown IDs throw KeyError."""
 function pyconvert_remove_rule(id::Integer)
-    i = findfirst(r -> r.id == id, PYCONVERT_RULES)
-    i === nothing && throw(KeyError(id))
-    deleteat!(PYCONVERT_RULES, i)
-    pyconvert_invalidate!()
+    lock(PYCONVERT_LOCK) do
+        rules = copy(pyconvert_snapshot().registry.rules)
+        i = findfirst(r -> r.id == id, rules)
+        i === nothing && throw(KeyError(id))
+        deleteat!(rules, i)
+        pyconvert_update!(rules)
+    end
     nothing
 end
 
 """Replace a rule, preserving its ID and creation position."""
 function pyconvert_replace_rule(id::Integer, source::String, T::Type, f::Function; scope::Type=T)
-    i = findfirst(r -> r.id == id, PYCONVERT_RULES)
-    i === nothing && throw(KeyError(id))
-    source = pyconvert_source_name(source)
-    pyconvert_source!(source)
-    PYCONVERT_RULES[i] = PyConvertRule(id, source, T, scope, f)
-    pyconvert_invalidate!()
-    id
+    lock(PYCONVERT_LOCK) do
+        rules = copy(pyconvert_snapshot().registry.rules)
+        i = findfirst(r -> r.id == id, rules)
+        i === nothing && throw(KeyError(id))
+        pyconvert_validate_rule(T, scope)
+        rules[i] = PyConvertRule(id, pyconvert_source_name(source), T, scope, f, true)
+        pyconvert_update!(rules)
+        id
+    end
 end
 
 # Rule results only need a wrapper when the successful value is ambiguous.
@@ -170,14 +247,15 @@ function pyconvert_resolve(name::String)
     pyisinstance(m, pybuiltins.type) || throw(ArgumentError("$name is not a Python type"))
     m
 end
-function pyconvert_resolve_pending!(encountered=PyNULL)
-    changed = false
-    for s in PYCONVERT_SOURCES
-        s.name in PYCONVERT_PENDING || continue
+function pyconvert_prepare(registry, encountered)
+    sources = registry.sources
+    pending = registry.pending
+    for (i, s) in enumerate(sources)
+        s.name in pending || continue
         t = pyconvert_resolve(s.name)
         # Types made with exec need not be exported by their named module.
         # Resolve registered real ancestors by identity, without using MRO order.
-        if pyisnull(t) && !pyisnull(encountered)
+        if pyisnull(t)
             for base in encountered.__mro__
                 if pyconvert_typename(base) == s.name
                     t = base
@@ -186,11 +264,19 @@ function pyconvert_resolve_pending!(encountered=PyNULL)
             end
         end
         pyisnull(t) && continue
-        s.type = t
-        delete!(PYCONVERT_PENDING, s.name)
-        changed = true
+        if sources === registry.sources
+            sources = copy(sources)
+            pending = copy(pending)
+        end
+        sources[i] = PyConvertSource(s.name, t, s.index, 0)
+        delete!(pending, s.name)
     end
-    changed && pyconvert_invalidate!()
+    !registry.dirty && sources === registry.sources && return registry
+    active = filter(s -> !(s.name in pending), sources)
+    order = pyconvert_order!(active, registry.rules)
+    # The source records are immutable. Keep pending sources for later misses.
+    append!(active, filter(s -> s.name in pending, sources))
+    PyConvertRegistry(registry.rules, active, pending, order, false)
 end
 
 function pyconvert_subtype(a::PyConvertSource, b::PyConvertSource)
@@ -214,11 +300,7 @@ function pyconvert_toposort(edges, priorities, indices)
     end
     order
 end
-function pyconvert_order!()
-    PYCONVERT_DIRTY[] || return
-    sources = filter(s -> !(s.name in PYCONVERT_PENDING) &&
-        (s.name in PYCONVERT_PROTOCOLS || s.name in ("builtins:object","juliacall:JlBase") ||
-         any(r -> r.source == s.name, PYCONVERT_RULES)), PYCONVERT_SOURCES)
+function pyconvert_order!(sources, rules)
     edges = [pyconvert_subtype(a,b) for a in sources, b in sources]
     priorities = [s.name == "juliacall:JlBase" ? 30 :
                   s.name == "<buffer>" ? 10 : s.name in PYCONVERT_PROTOCOLS ? 20 : 0 for s in sources]
@@ -233,27 +315,88 @@ function pyconvert_order!()
         edges[i,j] && (priorities[i] = max(priorities[i], priorities[j]))
     end
     order = pyconvert_toposort(edges, priorities, [s.index for s in sources])
-    empty!(PYCONVERT_ORDER)
+    ordered = PyConvertRule[]
     emitted = Set{String}()
     for i in order
-        sources[i].priority = priorities[i]
+        s = sources[i]
+        sources[i] = PyConvertSource(s.name, s.type, s.index, priorities[i])
         sources[i].name in emitted && continue
         aliases = [s.name for s in sources if s.name == sources[i].name ||
             (!pyisnull(s.type) && !pyisnull(sources[i].type) && pyis(s.type,sources[i].type))]
         union!(emitted,aliases)
-        append!(PYCONVERT_ORDER, filter(r -> r.source in aliases, PYCONVERT_RULES))
+        append!(ordered, filter(r -> r.source in aliases, rules))
     end
-    PYCONVERT_DIRTY[] = false
+    ordered
 end
-pyconvert_scope(R, S) = R isa Union ? pyconvert_scope(R.a,S) || pyconvert_scope(R.b,S) : R <: S
-pyconvert_eligible(r, R) = pyconvert_scope(R,r.scope) && typeintersect(r.type,R) !== Union{}
-function pyconvert_matches(name, t)
+
+# Filter request arms before intersecting with the output. A broad arm cannot
+# borrow another arm's opt-in to a narrower scope.
+function pyconvert_scoped_request(R, scope)
+    R isa Union && return Union{pyconvert_scoped_request(R.a, scope), pyconvert_scoped_request(R.b, scope)}
+    R <: scope && R !== Py ? R : Union{}
+end
+function pyconvert_targets(r, R)
+    request = pyconvert_scoped_request(R, r.scope)
+    targets = Utils.explode_union(typeintersect(r.type, request))
+    filter!(T -> T !== Py, targets)
+end
+pyconvert_eligible(r, R) = !isempty(pyconvert_targets(r, R))
+
+function pyconvert_matches(registry, name, t)
     name in PYCONVERT_PROTOCOLS && return pyconvert_protocol(name,t)
-    s = findfirst(s -> s.name == name, PYCONVERT_SOURCES)
+    s = findfirst(s -> s.name == name, registry.sources)
     s === nothing && return (u = pyconvert_resolve(name); !pyisnull(u) && pyissubclass(t,u))
-    u = PYCONVERT_SOURCES[s].type
+    u = registry.sources[s].type
     pyisnull(u) && (u = pyconvert_resolve(name))
     !pyisnull(u) && pyissubclass(t,u)
+end
+
+# Track only the current path. A sibling can refer to the same object, and a
+# named tuple can legitimately convert itself to a Tuple for its field values.
+struct PyConvertFrame
+    ptr::C.PyPtr
+    target::Type
+end
+const PYCONVERT_PATH = Utils.OncePerTask{Vector{PyConvertFrame}}(Vector{PyConvertFrame})
+
+function pyconvert_guard(::Type{T}, rule) where T
+    function guarded(ctx, x::Py)
+        path = PYCONVERT_PATH()
+        ptr = getptr(x)
+        for frame in path
+            if frame.ptr === ptr && frame.target === T
+                error("cyclic Python object encountered while converting to Julia '$T'")
+            end
+        end
+        # Keep the object alive while its address is on the stack.
+        Base.GC.@preserve x begin
+            push!(path, PyConvertFrame(ptr, T))
+            try
+                rule(ctx, x)
+            finally
+                pop!(path)
+            end
+        end
+    end
+end
+
+# A collection of scalar values cannot contain itself. Only make this
+# deduction for our own collection rules, never for a user-supplied function.
+const PYCONVERT_LEAF_VALUE = Union{Bool,Int,Float64,String,Py,Nothing,Missing}
+const PYCONVERT_LEAF_COLLECTION = Union{
+    Vector{<:PYCONVERT_LEAF_VALUE},
+    Set{<:PYCONVERT_LEAF_VALUE},
+    Tuple{Vararg{PYCONVERT_LEAF_VALUE}},
+    Pair{<:PYCONVERT_LEAF_VALUE,<:PYCONVERT_LEAF_VALUE},
+}
+function pyconvert_check_cycles(r::PyConvertRule, T)
+    r.check_cycles || return false
+    if r.func === pyconvert_rule_iterable
+        return !(T <: PYCONVERT_LEAF_COLLECTION)
+    elseif r.func === pyconvert_rule_mapping
+        return !(T <: Dict{<:PYCONVERT_LEAF_VALUE,<:PYCONVERT_LEAF_VALUE})
+    end
+    true
 end
 
 # Closures capture the calling convention once, for this context and target type.
@@ -264,38 +407,71 @@ function pyconvert_fix(ctx, ::Type{T}, f) where T
         (ctx, x) -> pyconvert_raw(T,f(T,x))
     end
 end
-struct PyConvertSelection
-    type::Py # Own a reference: cached pointers can never be recycled underneath us.
-    rules::Vector{Function}
-    firstfunc::Any
-    firsttarget::Type
-end
-const PYCONVERT_RULES_CACHE = Dict{Tuple{Type,Type},Dict{C.PyPtr,PyConvertSelection}}()
-@generated pyconvert_rules_cache(::Type{CTX}, ::Type{T}) where {CTX,T} =
-    get!(Dict{C.PyPtr,PyConvertSelection}, PYCONVERT_RULES_CACHE, (CTX,T))
-function pyconvert_selection(ctx, ::Type{R}, tptr) where R
-    cache = pyconvert_rules_cache(typeof(ctx), R)
-    haskey(cache,tptr) && return cache[tptr]
-    t = pynew(incref(tptr))
-    mod = pystr(String, pygetattr(t,"__module__","<unknown>"))
-    if !(mod in PYCONVERT_MODULES)
-        pyconvert_resolve_pending!(t)
-        push!(PYCONVERT_MODULES,mod)
+pyconvert_cache_key(ctx, ::Type{R}) where R = Tuple{typeof(ctx),Type{R}}
+
+function pyconvert_lookup(snapshot, ctx, ::Type{R}, tptr) where R
+    key = pyconvert_cache_key(ctx, R)
+    # Repeated scalar conversions usually use the same selection as the last
+    # miss. Its owning reference keeps this pointer valid for the snapshot.
+    if snapshot.last_key === key
+        selection = snapshot.last_selection::PyConvertSelection
+        getptr(selection.type) == tptr && return selection
     end
-    pyconvert_order!()
+    cache = get(snapshot.cache, key, nothing)
+    cache === nothing ? nothing : get(cache, tptr, nothing)
+end
+
+function pyconvert_select(registry, ctx, R, t)
     rules = Function[]
     firstfunc, firsttarget = nothing, Union{}
-    for r in PYCONVERT_ORDER
-        pyconvert_eligible(r,R) && pyconvert_matches(r.source,t) || continue
-        for T in Utils.explode_union(typeintersect(r.type,R))
-            T === Union{} && continue
-            if isempty(rules)
+    for r in registry.order
+        targets = pyconvert_targets(r, R)
+        isempty(targets) && continue
+        pyconvert_matches(registry, r.source, t) || continue
+        for T in targets
+            rule = pyconvert_fix(ctx, T, r.func)
+            if pyconvert_check_cycles(r, T)
+                rule = pyconvert_guard(T, rule)
+            elseif isempty(rules)
                 firstfunc, firsttarget = r.func, T
             end
-            push!(rules,pyconvert_fix(ctx,T,r.func))
+            push!(rules, rule)
         end
     end
-    cache[tptr] = PyConvertSelection(t,rules,firstfunc,firsttarget)
+    PyConvertSelection(t, rules, firstfunc, firsttarget)
+end
+
+function pyconvert_selection(ctx, ::Type{R}, tptr) where R
+    snapshot = pyconvert_snapshot()
+    selection = pyconvert_lookup(snapshot, ctx, R, tptr)
+    selection === nothing ? pyconvert_miss(snapshot, ctx, R, tptr) : selection
+end
+
+function pyconvert_miss(snapshot, ctx, R, tptr)
+    t = pynew(incref(tptr))
+    key = pyconvert_cache_key(ctx, R)
+    while true
+        # Python attribute access and subclass checks may call back into Julia.
+        # Build outside the lock, then retry if the registry changed meanwhile.
+        registry = pyconvert_prepare(snapshot.registry, t)
+        selection = pyconvert_select(registry, ctx, R, t)
+        lock(PYCONVERT_LOCK)
+        try
+            current = pyconvert_snapshot()
+            if current.registry !== snapshot.registry
+                snapshot = current
+                continue
+            end
+            cache = registry === current.registry ? copy(current.cache) : PyConvertCache()
+            entries = haskey(cache, key) ? copy(cache[key]) : Dict{C.PyPtr,PyConvertSelection}()
+            entries[tptr] = selection
+            cache[key] = entries
+            pyconvert_publish!(registry, cache, key, selection)
+            return selection
+        finally
+            unlock(PYCONVERT_LOCK)
+        end
+    end
 end
 
 # Direct calls only when the cache proves this is the first selected rule and
@@ -319,6 +495,7 @@ end
 end
 
 function pytryconvert_plain(ctx, ::Type{T}, x::Py) where T
+    T === Py && return x
     selection = pyconvert_selection(ctx,T,C.Py_Type(x))
     if !isempty(selection.rules)
         ans = pyconvert_first(ctx,T,x,selection)
@@ -333,8 +510,9 @@ end
 pyconvert_preference_type(::Val{T}) where T = T
 function pytryconvert_raw(ctx::PyConvertContext, ::Type{T}, x_) where T
     x = Py(x_)
+    T === Py && return x
     for (source, preferred) in ctx.prefer
-        pyconvert_matches(source,pytype(x)) || continue
+        pyconvert_matches(pyconvert_snapshot().registry, source, pytype(x)) || continue
         Q = typeintersect(T,pyconvert_preference_type(preferred))
         Q === Union{} && continue
         ans = pytryconvert_plain(ctx,Q,x)
@@ -360,23 +538,33 @@ function pytryconvert(ctx::PyConvertContext, ::Type{T}, x) where T
 end
 pytryconvert(::Type{T}, x; prefer=()) where T = pytryconvert(PyConvertContext(;prefer),T,x)
 
+# Inspection previews the same resolution as a miss, without invalidating
+# existing selections or publishing newly resolved aliases.
+function pyconvert_inspect_registry(R, t)
+    snapshot = pyconvert_snapshot()
+    hit = pyconvert_lookup(snapshot, PYCONVERT_DEFAULT_CONTEXT, R, getptr(t))
+    hit === nothing ? pyconvert_prepare(snapshot.registry, t) : snapshot.registry
+end
+
 """Inspect source-matching rules in global order, including destination eligibility."""
 function pyconvert_rules(R::Type, x)
-    t = pytype(Py(x))
-    pyconvert_resolve_pending!()
-    pyconvert_order!()
-    [(; r.id, r.source, output=r.type, r.scope,
-        priority=only(s.priority for s in PYCONVERT_SOURCES if s.name==r.source),
-        order=i, eligible=pyconvert_eligible(r,R))
-     for (i,r) in enumerate(PYCONVERT_ORDER) if pyconvert_matches(r.source,t)]
+    @pyregion begin
+        t = pytype(Py(x))
+        registry = pyconvert_inspect_registry(R, t)
+        [(; r.id, r.source, output=r.type, r.scope,
+            priority=only(s.priority for s in registry.sources if s.name == r.source),
+            order=i, eligible=pyconvert_eligible(r, R))
+         for (i, r) in enumerate(registry.order) if pyconvert_matches(registry, r.source, t)]
+    end
 end
 function pyconvert_preferred_type(t::Py)
-    pyconvert_resolve_pending!()
-    pyconvert_order!()
-    for r in PYCONVERT_ORDER
-        pyconvert_eligible(r,Any) && pyconvert_matches(r.source,t) && return r.type
+    @pyregion begin
+        registry = pyconvert_inspect_registry(Any, t)
+        for r in registry.order
+            pyconvert_eligible(r, Any) && pyconvert_matches(registry, r.source, t) && return r.type
+        end
+        Py
     end
-    Py
 end
 
 """
@@ -435,31 +623,30 @@ function init_pyconvert()
     pyimport("numbers")
     pyimport("collections.abc")
     pyimport("io")
-    pyconvert_source!("builtins:object")
-    pyconvert_add_rule("builtins:None", Nothing, pyconvert_rule_none; scope=Any)
-    pyconvert_add_rule("builtins:bool", Bool, pyconvert_rule_bool; scope=Any)
-    pyconvert_add_rule("builtins:float", Float64, pyconvert_rule_float; scope=Any)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("builtins:None", Nothing, pyconvert_rule_none; scope=Any)
+    pyconvert_add_leaf_rule("builtins:bool", Bool, pyconvert_rule_bool; scope=Any)
+    pyconvert_add_leaf_rule("builtins:float", Float64, pyconvert_rule_float; scope=Any)
+    pyconvert_add_leaf_rule(
         "builtins:complex",
         Complex{Float64},
         pyconvert_rule_complex;
         scope = Any,
     )
-    pyconvert_add_rule("numbers:Integral", Integer, pyconvert_rule_int; scope=Any)
-    pyconvert_add_rule("builtins:str", String, pyconvert_rule_str; scope=Any)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("numbers:Integral", Integer, pyconvert_rule_int; scope=Any)
+    pyconvert_add_leaf_rule("builtins:str", String, pyconvert_rule_str; scope=Any)
+    pyconvert_add_leaf_rule(
         "builtins:bytes",
         Base.CodeUnits{UInt8,String},
         pyconvert_rule_bytes;
         scope = Any,
     )
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule(
         "builtins:range",
         StepRange{<:Integer,<:Integer},
         pyconvert_rule_range;
         scope = Any,
     )
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule(
         "numbers:Rational",
         Rational{<:Integer},
         pyconvert_rule_fraction;
@@ -467,74 +654,58 @@ function init_pyconvert()
     )
     pyconvert_add_rule("builtins:tuple", NamedTuple, pyconvert_rule_iterable; scope=Any)
     pyconvert_add_rule("builtins:tuple", Tuple, pyconvert_rule_iterable; scope=Any)
-    pyconvert_add_rule("datetime:datetime", DateTime, pyconvert_rule_datetime; scope=Any)
-    pyconvert_add_rule("datetime:date", Date, pyconvert_rule_date; scope=Any)
-    pyconvert_add_rule("datetime:time", Time, pyconvert_rule_time; scope=Any)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("datetime:datetime", DateTime, pyconvert_rule_datetime; scope=Any)
+    pyconvert_add_leaf_rule("datetime:date", Date, pyconvert_rule_date; scope=Any)
+    pyconvert_add_leaf_rule("datetime:time", Time, pyconvert_rule_time; scope=Any)
+    pyconvert_add_leaf_rule(
         "datetime:timedelta",
         Microsecond,
         pyconvert_rule_timedelta;
         scope = Any,
     )
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule(
         "builtins:BaseException",
         PyException,
         pyconvert_rule_exception;
         scope = Any,
     )
 
-    pyconvert_add_rule("builtins:None", Missing, pyconvert_rule_none)
+    pyconvert_add_leaf_rule("builtins:None", Missing, pyconvert_rule_none)
     for source in ("builtins:Ellipsis", "builtins:NotImplemented")
-        pyconvert_add_rule(source, Nothing, pyconvert_rule_none)
-        pyconvert_add_rule(source, Missing, pyconvert_rule_none)
+        pyconvert_add_leaf_rule(source, Nothing, pyconvert_rule_none)
+        pyconvert_add_leaf_rule(source, Missing, pyconvert_rule_none)
     end
-    pyconvert_add_rule("builtins:bool", Number, pyconvert_rule_bool)
+    pyconvert_add_leaf_rule("builtins:bool", Number, pyconvert_rule_bool)
     # Real/Complex ABC membership does not promise lossless __float__/__complex__.
     # Integral and Rational sources have their own exact representation rules.
-    pyconvert_add_rule("builtins:float", Number, pyconvert_rule_float)
-    pyconvert_add_rule("builtins:float", Nothing, pyconvert_rule_float)
-    pyconvert_add_rule("builtins:float", Missing, pyconvert_rule_float)
-    pyconvert_add_rule("builtins:complex", Number, pyconvert_rule_complex)
-    pyconvert_add_rule("numbers:Integral", Number, pyconvert_rule_int)
-    pyconvert_add_rule("builtins:str", Symbol, pyconvert_rule_str)
-    pyconvert_add_rule("builtins:str", Char, pyconvert_rule_str)
-    pyconvert_add_rule("builtins:bytes", Vector{UInt8}, pyconvert_rule_bytes)
-    pyconvert_add_rule(
+    pyconvert_add_leaf_rule("builtins:float", Number, pyconvert_rule_float)
+    pyconvert_add_leaf_rule("builtins:float", Nothing, pyconvert_rule_float)
+    pyconvert_add_leaf_rule("builtins:float", Missing, pyconvert_rule_float)
+    pyconvert_add_leaf_rule("builtins:complex", Number, pyconvert_rule_complex)
+    pyconvert_add_leaf_rule("numbers:Integral", Number, pyconvert_rule_int)
+    pyconvert_add_leaf_rule("builtins:str", Symbol, pyconvert_rule_str)
+    pyconvert_add_leaf_rule("builtins:str", Char, pyconvert_rule_str)
+    pyconvert_add_leaf_rule("builtins:bytes", Vector{UInt8}, pyconvert_rule_bytes)
+    pyconvert_add_leaf_rule(
         "builtins:range",
         UnitRange{<:Integer},
         pyconvert_rule_range;
         scope = AbstractRange,
     )
-    pyconvert_add_rule("numbers:Rational", Number, pyconvert_rule_fraction)
-    pyconvert_add_rule(
-        "collections.abc:Iterable",
-        Vector,
-        pyconvert_rule_iterable,
-    )
-    pyconvert_add_rule("collections.abc:Iterable", Tuple, pyconvert_rule_iterable)
-    pyconvert_add_rule("collections.abc:Iterable", Pair, pyconvert_rule_iterable)
-    pyconvert_add_rule("collections.abc:Iterable", Set, pyconvert_rule_iterable)
-    pyconvert_add_rule(
-        "collections.abc:Sequence",
-        Vector,
-        pyconvert_rule_iterable,
-    )
+    pyconvert_add_leaf_rule("numbers:Rational", Number, pyconvert_rule_fraction)
+    pyconvert_add_rule("builtins:tuple", Pair, pyconvert_rule_iterable)
+    pyconvert_add_rule("collections.abc:Sequence", Vector, pyconvert_rule_iterable; scope=Any)
     pyconvert_add_rule("collections.abc:Sequence", Tuple, pyconvert_rule_iterable)
-    pyconvert_add_rule("collections.abc:Set", Set, pyconvert_rule_iterable)
-    pyconvert_add_rule("collections.abc:Mapping", Dict, pyconvert_rule_mapping)
-    pyconvert_add_rule(
+    pyconvert_add_rule("collections.abc:Set", Set, pyconvert_rule_iterable; scope=Any)
+    pyconvert_add_rule("collections.abc:Mapping", Dict, pyconvert_rule_mapping; scope=Any)
+    pyconvert_add_leaf_rule(
         "datetime:timedelta",
         Millisecond,
         pyconvert_rule_timedelta,
     )
-    pyconvert_add_rule("datetime:timedelta", Second, pyconvert_rule_timedelta)
-    pyconvert_add_rule("datetime:timedelta", Nanosecond, pyconvert_rule_timedelta)
+    pyconvert_add_leaf_rule("datetime:timedelta", Second, pyconvert_rule_timedelta)
+    pyconvert_add_leaf_rule("datetime:timedelta", Nanosecond, pyconvert_rule_timedelta)
 
-    pyconvert_add_rule("builtins:list", Vector, pyconvert_rule_iterable; scope=Any)
-    pyconvert_add_rule("builtins:dict", Dict, pyconvert_rule_mapping; scope=Any)
-    for source in ("builtins:set", "builtins:frozenset")
-        pyconvert_add_rule(source, Set, pyconvert_rule_iterable; scope=Any)
-    end
     # Independent protocol matchers retain their definition-order precedence.
     for source in PYCONVERT_PROTOCOLS
         pyconvert_add_rule(source, Array, pyconvert_rule_array; scope=Any)

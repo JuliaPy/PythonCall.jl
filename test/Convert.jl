@@ -108,7 +108,7 @@ end
     @test x2 === 'Ψ'
 end
 
-@testitem "iterable → Tuple" begin
+@testitem "sequence → Tuple" begin
     t1 = pyconvert(Tuple, (1, 2))
     @test t1 === (1, 2)
     t2 = pyconvert(Tuple{Vararg{Int}}, (3, 4, 5))
@@ -120,7 +120,7 @@ end
     @test t4 === ntuple(i -> i, 30)
 end
 
-@testitem "iterable → Vector" begin
+@testitem "sequence → Vector" begin
     x1 = pyconvert(Vector, pylist([1, 2]))
     @test x1 isa Vector{Int}
     @test x1 == [1, 2]
@@ -132,7 +132,7 @@ end
     @test x3 == [4.0, 5.0, 6.0]
 end
 
-@testitem "iterable → Set" begin
+@testitem "set → Set" begin
     x1 = pyconvert(Set, pyset([1, 2]))
     @test x1 isa Set{Int}
     @test x1 == Set([1, 2])
@@ -144,7 +144,7 @@ end
     @test x3 == Set([4.0, 5.0, 6.0])
 end
 
-@testitem "iterable → Pair" begin
+@testitem "tuple → Pair" begin
     @test_throws Exception pyconvert(Pair, ())
     @test_throws Exception pyconvert(Pair, (1,))
     @test_throws Exception pyconvert(Pair, (1, 2, 3))
@@ -340,6 +340,239 @@ end
     @test pyconvert(Any, x) == "Hello!!" # Broken before PR #365
 end
 
+@testitem "collection protocols and lazy iterables" begin
+    xs = pylist([1, 2])
+    tup = pytuple(xs)
+    values = pyset(xs)
+    mapping = pydict(1 => 2, 3 => 4)
+    collections = pyimport("collections")
+    seq = collections.deque(xs)
+    @test pyconvert(Any, seq) isa Vector{Int}
+    @test pyconvert(Any, seq) == [1, 2]
+    @test pyconvert(Tuple{Int,Int}, seq) === (1, 2)
+    @test pyconvert(PyList, seq) isa PyList
+    @test pyconvert(Any, tup) === (1, 2)
+    @test pyconvert(Vector, tup) == [1, 2]
+    @test pyconvert(Tuple, xs) === (1, 2)
+    @test pyconvert(Any, mapping.keys()) isa Set{Int}
+    @test pyconvert(Any, mapping.keys()) == Set([1, 3])
+    @test pyconvert(Any, collections.UserDict(mapping)) isa Dict{Int,Int}
+    @test pyconvert(Any, collections.UserDict(mapping)) == Dict(1 => 2, 3 => 4)
+    @test pyconvert(Any, pystr("ab")) === "ab"
+    @test pyconvert(Any, pyrange(2)) isa StepRange
+    for (x, targets) in (
+        (xs, (Pair, Set, Dict)),
+        (tup, (Set, Dict)),
+        (values, (Vector, Tuple, Pair, Dict)),
+        (mapping, (Vector, Tuple, Pair, Set)),
+    )
+        for T in targets
+            @test pytryconvert(T, x) === nothing
+        end
+    end
+    @test pyconvert(Any, pybuiltins.frozenset(xs)) == Set([1, 2])
+    it = pyiter(xs)
+    for T in (Vector, Tuple, Pair, Set, Dict)
+        @test pytryconvert(T, it) === nothing
+    end
+    pref = ("collections.abc:Iterator" => Tuple{Int},)
+    @test pytryconvert(Tuple, it; prefer = pref) === nothing
+    lazy = pyconvert(Any, it; prefer = pref)
+    @test lazy isa PyIterable
+    @test collect(lazy) == [1, 2]
+end
+
+@testitem "conversion cycles and shared references" begin
+    xs = pylist()
+    xs.append(xs)
+    try
+        @test_throws "cyclic Python object" pyconvert(Any, xs)
+        @test_throws "cyclic Python object" pyconvert(Vector, xs, :default)
+        @test_throws "cyclic Python object" pytryconvert(Any, xs)
+        @test pytryconvert(Vector{Int}, xs) === nothing
+        @test pyis(pyconvert(Vector{Py}, xs)[1], xs)
+        @test pyis(pyconvert(Any, xs; prefer=("list" => PyList,)), xs)
+    finally
+        xs.clear()
+    end
+    # The same object can be converted after a failed attempt.
+    xs.append(1)
+    @test pyconvert(Any, xs) == [1]
+    @test pyconvert(Any, pylist([xs, xs])) == [[1], [1]]
+
+    d = pydict("child" => xs)
+    xs.append(d)
+    try
+        @test_throws "cyclic Python object" pyconvert(Any, d)
+        @test_throws "cyclic Python object" pyconvert(Any, xs)
+    finally
+        xs.clear()
+    end
+    @test pyconvert(Any, d) == Dict("child" => Any[])
+
+    # NamedTuple converts its own source again with a Tuple target.
+    nt = pyimport("collections").namedtuple("Record", "value")(1)
+    @test pyconvert(Any, nt) === (value=1,)
+end
+
+@testitem "custom conversion cycles are task local" begin
+    ns = pyimport("types").ModuleType("convert_cycle_test")
+    modules = pyimport("sys").modules
+    modules["convert_cycle_test"] = ns
+    pyexec("class Node: pass", ns.__dict__)
+    x = ns.Node()
+    source = "convert_cycle_test:Node"
+    id = pyconvert_add_rule(source, Int, (T, x) -> pyconvert(T, x))
+    try
+        @test_throws "cyclic Python object" pyconvert(Int, x)
+        pyconvert_replace_rule(id, source, Int, (ctx, T, x) -> pyconvert(ctx, T, x))
+        @test_throws "cyclic Python object" pytryconvert(Int, x)
+
+        owner = current_task()
+        function from_other_task(ctx, T, x)
+            current_task() === owner || return 42
+            fetch(@async pyconvert(ctx, T, x))
+        end
+        pyconvert_replace_rule(id, source, Int, from_other_task)
+        @test pyconvert(Int, x) === 42
+        pyconvert_replace_rule(id, source, Int, (T, x) -> nothing)
+        @test pytryconvert(Int, x) === nothing
+        @test pytryconvert(Int, x) === nothing
+    finally
+        pyconvert_remove_rule(id)
+        modules.pop("convert_cycle_test")
+    end
+end
+
+@testitem "container bounds and recursive preferences" begin
+    @test pyconvert(Any, pyset()) isa Set{Any}
+    @test pyconvert(Set{<:Real}, pyset()) isa Set{Real}
+    @test pyconvert(Set{Union{}}, pyset()) isa Set{Union{}}
+    @test pyconvert(Vector{Union{}}, pylist()) isa Vector{Union{}}
+    @test pyconvert(Dict{String,Union{}}, pydict()) isa Dict{String,Union{}}
+    @test pyconvert(Dict{String}, pydict()) isa Dict{String,Any}
+    @test pyconvert(Vector{>:Int}, pylist([2.5])) isa Vector{Real}
+    @test pyconvert(Set{>:Int}, pyset([2.5])) isa Set{Real}
+    @test pyconvert(Dict{String,<:Real}, pydict("a" => 1)) isa Dict{String,Int}
+    mixed = pyconvert(Any, pyset(Any[1, 2.5]))
+    @test mixed isa Set{Real}
+    @test any(x -> x isa Int, mixed)
+    @test any(x -> x isa Float64, mixed)
+    large = 2^53 + 1
+    @test length(pyconvert(Any, pyset(Any[large, Float64(large)]))) == 2
+
+    ctx = PyConvertContext(; prefer=("int" => Int8,))
+    tup = pytuple((1, 2))
+    @test pyconvert(ctx, Any, tup) === (Int8(1), Int8(2))
+    @test pyconvert(ctx, Tuple{Any,Any}, tup) === (Int8(1), Int8(2))
+    @test pyconvert(ctx, Pair, tup) === (Int8(1) => Int8(2))
+    @test pyconvert(ctx, Any, pyset([1, 2])) isa Set{Int8}
+    @test pyconvert(ctx, Any, pydict(1 => 2)) isa Dict{Int8,Int8}
+    nt = pyimport("collections").namedtuple("Record", "value")(1)
+    @test pyconvert(ctx, Any, nt) === (value=Int8(1),)
+end
+
+@testitem "rule validation, scoped unions and Py identity" begin
+    source = "builtins:list"
+    x = pylist([1, 2])
+    f = (T, x) -> error("unexpected rule")
+    @test_throws ArgumentError pyconvert_add_rule(source, Union{Int,String}, f; scope=Int)
+    @test_throws ArgumentError pyconvert_add_rule(source, Py, f; scope=Any)
+    @test_throws ArgumentError pyconvert_add_rule(source, Union{Py,Int}, f)
+    targets = Type[]
+    id = pyconvert_add_rule(source, Vector, (T, x) -> (push!(targets, T); nothing))
+    try
+        @test_throws ArgumentError pyconvert_replace_rule(id, source, Any, f; scope=Int)
+        @test_throws ArgumentError pyconvert_replace_rule(id, source, Py, f)
+        request = Union{Vector{Int},AbstractVector{String}}
+        @test pyconvert(request, x) == [1, 2]
+        @test targets == [Vector{Int}]
+        pyconvert_replace_rule(id, source, Any, f; scope=Any)
+        ctx = PyConvertContext(; prefer=("list" => Vector,))
+        @test pyconvert(Py, x) === x
+        @test pyconvert(Py, x, :default) === x
+        @test pyconvert(ctx, Py, x) === x
+        @test pytryconvert(ctx, Py, x) === x
+        @test pyconvert(Any, x; prefer=("list" => Py,)) === x
+        @test !any(r -> r.eligible, pyconvert_rules(Py, x))
+        @test pyconvert(Union{Int,Py}, pyint(1)) === 1
+        @test pyconvert(Union{Int,Py}, pystr("bad")) isa Py
+    finally
+        pyconvert_remove_rule(id)
+    end
+end
+
+@testitem "removed sources and read-only diagnostics" begin
+    CV = PythonCall.Convert
+    modules = pyimport("sys").modules
+    ns = pyimport("types").ModuleType("convert_source_lifetime_test")
+    modules["convert_source_lifetime_test"] = ns
+    pyexec("class A: pass\nclass B: pass", ns.__dict__)
+    source = "convert_source_lifetime_test:Alias"
+    f = (T, x) -> "alias"
+    ids = [pyconvert_add_rule(source, String, f; scope=Any)]
+    try
+        ns.Alias = 42
+        @test_throws ArgumentError pyconvert(Any, ns.A())
+        pyconvert_replace_rule(only(ids), "convert_source_lifetime_test:A", String, f; scope=Any)
+        @test pyconvert(Any, ns.A()) == "alias"
+        @test !(source in CV.pyconvert_snapshot().registry.pending)
+        pyconvert_replace_rule(only(ids), source, String, f; scope=Any)
+        @test_throws ArgumentError pyconvert(Int, pyint(1))
+        pyconvert_remove_rule(pop!(ids))
+        @test pyconvert(Int, pyint(1)) === 1
+        @test !any(s -> s.name == source, CV.pyconvert_snapshot().registry.sources)
+
+        pydelattr(ns, "Alias")
+        push!(ids, pyconvert_add_rule(source, String, f; scope=Any))
+        x = ns.A()
+        @test pyconvert(Any, x) === x
+        ns.Alias = ns.B
+        before = CV.pyconvert_snapshot()
+        @test any(r -> r.id == only(ids), pyconvert_rules(Any, ns.B()))
+        @test CV.pyconvert_snapshot() === before
+        @test pyconvert(Any, ns.B()) == "alias"
+    finally
+        foreach(pyconvert_remove_rule, ids)
+        modules.pop("convert_source_lifetime_test")
+    end
+end
+
+@testitem "concurrent conversion registry updates" begin
+    ns = pyimport("types").ModuleType("convert_concurrent_test")
+    modules = pyimport("sys").modules
+    modules["convert_concurrent_test"] = ns
+    pyexec("class Value: pass", ns.__dict__)
+    x = ns.Value()
+    source = "convert_concurrent_test:Value"
+    first_rule = (T, x) -> 1
+    second_rule = (T, x) -> 2
+    id = pyconvert_add_rule(source, Int, first_rule)
+    try
+        @test pyconvert(Int, x) === 1
+        @sync begin
+            for _ in 1:4
+                Threads.@spawn begin
+                    for _ in 1:30
+                        pyconvert(Int, x) in (1, 2) || error("invalid cached rule")
+                        any(r -> r.id == id && r.eligible, pyconvert_rules(Int, x)) ||
+                            error("missing rule")
+                        yield()
+                    end
+                end
+            end
+            for i in 1:10
+                pyconvert_replace_rule(id, source, Int, isodd(i) ? second_rule : first_rule)
+                yield()
+            end
+        end
+        @test pyconvert(Int, x) === 1
+    finally
+        pyconvert_remove_rule(id)
+        modules.pop("convert_concurrent_test")
+    end
+end
+
 @testitem "conversion registry, scopes and global ordering" begin
     using PythonCall
     const CV = PythonCall.Convert
@@ -405,7 +638,7 @@ end
     # though the registrations are initialized by different modules.
     CV = PythonCall.Convert
     for source in CV.PYCONVERT_PROTOCOLS
-        rules = filter(r->r.source==source,CV.PYCONVERT_RULES)
+        rules = filter(r->r.source==source,CV.pyconvert_snapshot().registry.rules)
         @test [r.type for r in rules] == [Array,PyArray,AbstractArray]
         @test first(filter(r->CV.pyconvert_eligible(r,PyArray),rules)).type === PyArray
     end
@@ -442,8 +675,10 @@ end
 @testitem "scopes with parametric bounds and union normalization" begin
     using PythonCall
     CV = PythonCall.Convert
-    rule(T,S) = CV.PyConvertRule(1,"builtins:list",T,S,(_,_) -> error("ineligible"))
+    rule(T,S) = CV.PyConvertRule(1,"builtins:list",T,S,(_,_) -> error("ineligible"),true)
     @test CV.pyconvert_eligible(rule(Vector,AbstractVector),Vector{Int})
+    request = Union{Vector{Int},AbstractVector{String}}
+    @test CV.pyconvert_targets(rule(Vector, Vector), request) == [Vector{Int}]
     @test CV.pyconvert_eligible(rule(Vector,AbstractVector),Vector{<:Real})
     @test !CV.pyconvert_eligible(rule(Vector,Vector),AbstractVector)
     @test !CV.pyconvert_eligible(rule(Vector,Vector),Any)
@@ -533,6 +768,11 @@ class Iterator:
 class BadArray:
     def __array__(self):
         raise RuntimeError('array failed')
+class InvalidCapsule:
+    __array_struct__ = None
+class InvalidArrayResult:
+    def __array__(self):
+        return InvalidCapsule()
 """,ns.__dict__)
     source="convert_context_test:Value"
     id=pyconvert_add_rule(source,Any,(ctx,T,x)->pyconvert(ctx,Any,x.child);scope=Any)
@@ -544,9 +784,15 @@ class BadArray:
         @test pyconvert(Any,ns.Value();prefer=pref) isa PyList
         pyconvert_replace_rule(id,source,AbstractVector,(T,x)->pyconvert(Any,x.child);scope=Any)
         @test pyconvert(Any,ns.Value();prefer=pref) isa Vector
-        @test_throws "iterator failed" pyconvert(Vector,ns.Iterator())
-        @test pyconvert(Any,ns.Iterator()) isa PyIterable
+        @test pytryconvert(Vector, ns.Iterator()) === nothing
+        lazy = pyconvert(Any, ns.Iterator())
+        @test lazy isa PyIterable
+        @test_throws "iterator failed" collect(lazy)
         @test_throws "array failed" pyconvert(Any,ns.BadArray())
+        for x in (ns.InvalidCapsule(), ns.InvalidArrayResult())
+            @test pytryconvert(Array, x) === nothing
+            @test pyconvert(Any, x) === x
+        end
         pyconvert_replace_rule(id,source,AbstractVector,(T,x)->error("preference failed");scope=Any)
         @test_throws "preference failed" pyconvert(Any,ns.Value();prefer=(source=>Vector,))
     finally
@@ -657,7 +903,7 @@ end
 @testitem "scalar dispatch preserves singleton rules and overflow behavior" begin
     using PythonCall
     CV=PythonCall.Convert
-    original=only(r for r in CV.PYCONVERT_RULES if r.source=="builtins:None" && r.type===Nothing)
+    original=only(r for r in CV.pyconvert_snapshot().registry.rules if r.source=="builtins:None" && r.type===Nothing)
     x=pybuiltins.None
     @test pyconvert(Nothing,x) === nothing
     calls=Ref(0)
@@ -760,6 +1006,7 @@ numbers.Complex.register(ApproximateComplex)
             @test pyconvert(Float64,np.float32(1.5)) === 1.5
             @test pyconvert(ComplexF64,np.complex64(pycomplex(1,2))) === 1.0+2.0im
             @test pytryconvert(Int,np.float64(3.5)) === nothing
+            @test pytryconvert(Nothing, np.timedelta64("NaT")) === Some(nothing)
         end
     finally
         pyimport("sys").modules.pop("convert_numeric_source_test")
@@ -769,9 +1016,10 @@ end
 @testitem "effective source priorities are monotonic" begin
     using PythonCall
     CV=PythonCall.Convert
-    pyconvert_rules(Any,pyint(1))
-    active=Set(r.source for r in CV.PYCONVERT_ORDER)
-    sources=filter(s->s.name in active || s.name=="builtins:object",CV.PYCONVERT_SOURCES)
+    pyconvert(Any, pyint(1))
+    registry = CV.pyconvert_snapshot().registry
+    active = Set(r.source for r in registry.order)
+    sources = filter(s -> s.name in active || s.name == "builtins:object", registry.sources)
     for a in sources, b in sources
         CV.pyconvert_subtype(a,b) || continue
         @test a.priority >= b.priority
@@ -818,14 +1066,14 @@ class Child(Outer.Internal): pass
         # Registration and unrelated conversion do not import an optional module.
         @test !pycontains(modules,"convert_names_public")
         @test pyconvert(Int,pyint(1)) === 1
-        @test "convert_names_public:Public" in CV.PYCONVERT_PENDING
+        @test "convert_names_public:Public" in CV.pyconvert_snapshot().registry.pending
         modules["convert_names_public"] = api
         @test pyconvert(String,api.Public.__module__) == "convert_names_internal"
         @test pyconvert(String,api.Public.__qualname__) == "Outer.Internal"
         @test pyconvert(Any,impl.Child()) == "alias"
         rows = pyconvert_rules(Any,impl.Child())
         @test [r.id for r in rows if r.id in ids] == [firstalias,secondalias,base]
-        @test !("convert_names_public:Public" in CV.PYCONVERT_PENDING)
+        @test !("convert_names_public:Public" in CV.pyconvert_snapshot().registry.pending)
         # Preference lookup also works for an unregistered public alias.
         api.OtherName = impl.Outer.Internal
         @test pyconvert(Any,impl.Child();prefer=("convert_names_public:OtherName"=>Py,)) isa Py
@@ -878,6 +1126,7 @@ end
     else
         pd = pyimport("pandas")
         @test pyconvert(Any,pd.NA) === missing
+        @test pyconvert(Any,pd.NaT) === missing
         @test pytryconvert(Nothing,pd.NA) === Some(nothing)
         @test all(r.source=="pandas:NA" for r in pyconvert_rules(Any,pd.NA))
         df = pd.DataFrame()
@@ -886,7 +1135,7 @@ end
         a = pd.array(pylist([1,2]);dtype="Int64")
         @test pyconvert(PyList,a) isa PyList
         @test count(r->r.source=="pandas.api.extensions:ExtensionArray",pyconvert_rules(PyList,a)) == 1
-        @test !any(r->startswith(r.source,"pandas.core.") || startswith(r.source,"pandas._libs."),CV.PYCONVERT_RULES)
+        @test !any(r->startswith(r.source,"pandas.core.") || startswith(r.source,"pandas._libs."),CV.pyconvert_snapshot().registry.rules)
     end
 end
 
@@ -973,6 +1222,7 @@ end
             end
         end
         @test pyconvert(Any,pd.NA) === missing
+        @test pyconvert(Any,pd.NaT) === missing
     end
 end
 

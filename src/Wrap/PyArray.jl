@@ -66,8 +66,8 @@ function pyarray_make(
             try
                 return pyarray_make(A, y, PyArraySource_ArrayStruct(y, ya))
             catch exc
-            exc isa PyArrayUnsupported || rethrow()
-                @debug "failed to make PyArray from __array__().__array_interface__" exc =
+                exc isa PyArrayUnsupported || rethrow()
+                @debug "failed to make PyArray from __array__().__array_struct__" exc =
                     exc
             end
         end
@@ -75,7 +75,7 @@ function pyarray_make(
             try
                 return pyarray_make(A, y, PyArraySource_ArrayInterface(y, yi))
             catch exc
-            exc isa PyArrayUnsupported || rethrow()
+                exc isa PyArrayUnsupported || rethrow()
                 @debug "failed to make PyArray from __array__().__array_interface__" exc =
                     exc
             end
@@ -116,6 +116,8 @@ function pyarray_make(
     end
     # size
     size = pyarray_get_size(info, Val(N))::NTuple{N,Int}
+    any(<(0), size) && pyarray_unsupported("negative array dimension")
+    ptr == C_NULL && !any(iszero, size) && pyarray_unsupported("null data for nonempty array")
     # strides
     strides = pyarray_get_strides(info, Val(N), R, size)::NTuple{N,Int}
     # F (flags)
@@ -364,11 +366,23 @@ struct PyArraySource_ArrayStruct <: PyArraySource
     info::C.PyArrayInterface
 end
 function PyArraySource_ArrayStruct(x::Py, capsule::Py = x.__array_struct__)
-    name = C.PyCapsule_GetName(capsule)
-    ptr = C.PyCapsule_GetPointer(capsule, name)
-    info = unsafe_load(Ptr{C.PyArrayInterface}(ptr))
-    @assert info.two == 2
-    return PyArraySource_ArrayStruct(x, capsule, info)
+    @pyregion Base.GC.@preserve capsule begin
+        C.Py_Type(capsule) == C.POINTERS.PyCapsule_Type ||
+            pyarray_unsupported("__array_struct__ must be a capsule")
+        name = C.PyCapsule_GetName(capsule)
+        # Unnamed capsules legitimately return a null name.
+        name == C_NULL && errcheck()
+        ptr = C.PyCapsule_GetPointer(capsule, name)
+        if ptr == C_NULL
+            errcheck()
+            pyarray_unsupported("null __array_struct__ pointer")
+        end
+        info = unsafe_load(Ptr{C.PyArrayInterface}(ptr))
+        info.two == 2 || pyarray_unsupported("invalid array interface version")
+        info.nd >= 0 || pyarray_unsupported("negative array rank")
+        info.nd > 0 && info.shape == C_NULL && pyarray_unsupported("null array shape")
+        return PyArraySource_ArrayStruct(x, capsule, info)
+    end
 end
 
 function pyarray_get_R(src::PyArraySource_ArrayStruct)
@@ -442,6 +456,7 @@ function pyarray_get_R(src::PyArraySource_ArrayStruct)
         return Utils.StaticString{UInt32,div(size, 4)}
     elseif kind == 86  # V = void (should have descr)
         hasdescr || pyarray_unsupported("not supported: void dtype with no descr")
+        src.info.descr == C_NULL && pyarray_unsupported("null array descriptor")
         descr = pynew(incref(src.info.descr))
         T = pyarray_descr_to_type(descr)
         sizeof(T) == size ||
@@ -473,6 +488,13 @@ function pyarray_get_strides(
     size::NTuple{N,Int},
 ) where {N,R}
     ptr = src.info.strides
+    if ptr == C_NULL && N > 0
+        Utils.isflagset(src.info.flags, C.NPY_ARRAY_C_CONTIGUOUS) &&
+            return Utils.size_to_cstrides(sizeof(R), size)
+        Utils.isflagset(src.info.flags, C.NPY_ARRAY_F_CONTIGUOUS) &&
+            return Utils.size_to_fstrides(sizeof(R), size)
+        pyarray_unsupported("null strides for non-contiguous array")
+    end
     return ntuple(i -> Int(unsafe_load(ptr, i)), Val(N))
 end
 

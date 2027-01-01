@@ -7,9 +7,10 @@ Use `pyconvert(T, x)` to convert a Python object to a Julia type. With
 Exceptions raised during conversion propagate in either form.
 JuliaCall uses `T=Any` when passing Python arguments into Julia.
 
-`Py` is the identity/fallback representation: `pyconvert(Py, x::Py)` returns
-`x` directly. Rules should produce Julia representations rather than transform
-one Python object into another through a `Py` target.
+An exact `Py` target returns `Py(x)` directly, including with a context,
+preferences, a default or `pytryconvert`. A preference that selects `Py`
+also returns the original Python object. For a union such as `Union{Int,Py}`,
+ordinary rules try the other arms before falling back to `Py`.
 
 Canonical conversions prefer native Julia values: integers become `Int` or
 `BigInt` according to their value; floats, complex numbers, strings and
@@ -22,19 +23,32 @@ membership in `numbers.Real` or `numbers.Complex`, or implementing `__float__`
 or `__complex__`, does not by itself enable conversion. An exact conversion
 that declines cannot be retried through those potentially inexact methods.
 
-Lists become vectors, dictionaries become dictionaries, sets become sets,
-and tuples become tuples (named tuples retain their names).
-Array and buffer protocols produce native arrays before generic iterable
-conversion. Explicit `PyList`, `PyDict`, `PySet` and `PyArray` targets
-select Python-backed wrappers. Generic iterables remain lazy `PyIterable`
-wrappers; canonical conversion never consumes an arbitrary iterator.
+Python sequences such as lists and deques default to `Vector` and also support
+an explicit `Tuple` target. Python tuples prefer `Tuple` and named tuples retain
+their names. A two-item tuple also supports an explicit `Pair` target.
+More specific rules take precedence for strings, bytes and ranges.
+Python mappings become dictionaries and Python sets, including frozensets,
+become sets. For example,
+`pytryconvert(Vector, d)` returns `nothing` for a Python dictionary `d`.
+To collect its keys, use `collect(pyconvert(PyIterable, d))`.
 
-Native vector element types are inferred using Julia's `Base.promote_typejoin`,
+Array and buffer protocols produce native arrays. Explicit `PyList`,
+`PyDict`, `PySet` and `PyArray` targets select Python-backed wrappers.
+Generic iterables and iterators remain lazy `PyIterable` wrappers.
+To consume an iterator explicitly, use `collect(pyconvert(PyIterable{Int}, it))`.
+
+Native vector and set element types are inferred using Julia's `Base.promote_typejoin`,
 without converting the individual values to a promoted numeric type.
 Dictionary keys and values are inferred independently. Empty unconstrained
 containers use `Any`. Explicit element types are honored; abstract bounds,
 such as `Vector{<:Real}`, constrain each recursive conversion and the inferred
-element type. Cyclic containers are unsupported and may overflow the stack.
+element type.
+
+Eager conversion raises an error if a rule encounters the same Python object
+and target again on the active conversion path. This also applies to
+`pytryconvert` and `pyconvert` with a default. Repeated references in different
+branches convert independently, so native containers can lose shared identity.
+Use a Python-backed wrapper such as `PyList` to retain the original object.
 
 ## Preferences and context
 
@@ -58,8 +72,9 @@ such as `Int8` can override a more appropriate canonical conversion.
 
 Context propagation is explicit: a rule calls `pyconvert(ctx, T, child)`
 to propagate preferences, or `pyconvert(T, child)` for independent conversion.
-Built-in native vector and dictionary rules propagate context. A rule ignoring
-context does not propagate preferences to its children.
+Native vectors, sets, dictionaries, tuples, named tuples and pairs propagate
+preferences to their elements. Lazy wrappers convert elements on access using
+their declared element types and a fresh context.
 
 ## [Custom rules](@id py2jl-conversion-custom)
 
@@ -83,9 +98,15 @@ Replacement preserves the ID and creation position. Unknown IDs throw
 `KeyError`. Additions, removals, replacements and resolution of pending
 rules invalidate conversion caches.
 
-A rule is eligible for requested type `R` when `typeintersect(T,R)`
-is nonempty and `R <: S`. For normalized unions, at least one arm must
-be a subtype of `S`. Julia's union normalization can erase an explicit
+A rule's output must satisfy `T <: S`. Registration and replacement reject
+invalid scopes and explicit `Py` outputs, including unions containing `Py`.
+Rules advertising `Any` are allowed.
+
+For requested type `R`, keep only normalized request arms that are subtypes
+of `S` and intersect those arms with `T`. For example, a rule scoped to
+`Vector` can handle the `Vector{Int}` arm of
+`Union{Vector{Int},AbstractVector{String}}` but cannot handle the other arm.
+Julia's union normalization can erase an explicit
 subtype opt-in: `Union{AbstractArray,MyArray}` is just `AbstractArray`.
 Abstract and UnionAll output and scope types are supported.
 
@@ -111,6 +132,8 @@ supported; the context-aware form is preferred when applicable to that target.
 A rule receives a non-union target: each arm of the output/request
 intersection is tried before moving to the next rule. Union arm order is
 unspecified. Declines continue through all eligible rules. Exceptions propagate.
+If a custom rule consumes an iterator and then declines, later rules see only
+the remaining items.
 There is an implicit final `Py` fallback only when the requested type admits it.
 
 ### Source ordering
@@ -156,16 +179,19 @@ Other non-type source attributes are rejected; these five singleton locations
 are explicit exceptions. Looking up a pandas singleton never imports pandas.
 
 Optional modules are never imported merely to resolve rules or preferences.
-Pending rules enter the global order when their module is
-available in `sys.modules` and the named type can be resolved. Encountering
-a new Python source module checks pending rules; cache hits do not.
+Pending rules enter the global order when their module is available in
+`sys.modules` and the named type can be resolved. Each cache miss checks
+pending names, including public re-exports from other modules. Cache hits
+reuse the existing selection until a rule changes or a miss resolves a
+pending name. Removing the last rule for a source stops its resolution.
 Modules should define their relevant types and complete ABC registrations
 before conversion begins. Arbitrary later `ABC.register()` mutations are
 unsupported. Cached Python type identities retain owning references.
 
 `pyconvert_rules(T,x)` lists source-matching rules in global order, including
 ID, source, advertised output, scope, effective source priority and destination
-eligibility. The internal `PythonCall.Convert.pyconvert_preferred_type(t)`
+eligibility. Inspection previews resolution without changing the registry
+or invalidating cached conversions. The internal `PythonCall.Convert.pyconvert_preferred_type(t)`
 reports the first canonical candidate, which may decline for a particular value.
 
 ```@docs

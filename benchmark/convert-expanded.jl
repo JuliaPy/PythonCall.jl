@@ -25,11 +25,18 @@ function expanded_case(name,::Type{T},x,valid) where T
     tag=Val(T)
     (;name, target=T, run=()->expanded_value(tag,x), valid)
 end
-function expanded_cache(T)
-    if EXPANDED_NEW_API
-        ExpandedConvert.pyconvert_rules_cache(typeof(PyConvertContext()),T)
+function expanded_selection_miss!(T)
+    if isdefined(ExpandedConvert, :pyconvert_snapshot)
+        lock(ExpandedConvert.PYCONVERT_LOCK) do
+            snapshot = ExpandedConvert.pyconvert_snapshot()
+            cache = copy(snapshot.cache)
+            delete!(cache, ExpandedConvert.pyconvert_cache_key(PyConvertContext(), T))
+            ExpandedConvert.pyconvert_publish!(snapshot.registry, cache)
+        end
+    elseif EXPANDED_NEW_API
+        empty!(ExpandedConvert.pyconvert_rules_cache(typeof(PyConvertContext()), T))
     else
-        ExpandedConvert.pyconvert_rules_cache(T)
+        empty!(ExpandedConvert.pyconvert_rules_cache(T))
     end
 end
 function expanded_invalidate!()
@@ -73,7 +80,7 @@ end
 for i=1:16
     # These rules legitimately decline for this value. Old v1 has no scope
     # filtering and must try them; the redesign excludes their owned scopes.
-    expanded_register(prefix*"Scoped",Any,ExpandedScopedDecliner{i}();scope=ExpandedDestination{i})
+    expanded_register(prefix*"Scoped",Int,ExpandedScopedDecliner{i}();scope=Union{Int,ExpandedDestination{i}})
 end
 expanded_register(prefix*"Scoped",Int,expanded_success;scope=Any)
 expanded_register(prefix*"Preference",String,expanded_decline1;scope=Any)
@@ -105,7 +112,7 @@ cases=[
     expanded_case("single_rule",Int,ns.Success(),validint),
     expanded_case("decline_then_success",Int,ns.Declines(),validint),
     expanded_case("three_declines_then_success",Int,ns.ThreeDeclines(),validint),
-    expanded_case("sixteen_scoped_decliners",Int,ns.Scoped(),validint),
+    expanded_case("sixteen_scoped_decliners",Number,ns.Scoped(),validint),
     expanded_case("virtual_mapping_abc",Int,ns.VirtualMapping(),validint),
     expanded_case("buffer_only_native",Array,buffer,validbuffer),
     expanded_case("buffer_only_wrapper",PyArray,buffer,validbufferwrapper),
@@ -121,9 +128,9 @@ for (i,expected) in enumerate(EXPANDED_NEW_API ? (1,2,4,1) : (1,2,4,17))
     # number of eligible rules. This also detects accidental rule deduplication.
     t=(ns.Success,ns.Declines,ns.ThreeDeclines,ns.Scoped)[i]
     if EXPANDED_NEW_API
-        @assert count(r->r.eligible,pyconvert_rules(Int,t()))==expected case.name
+        @assert count(r->r.eligible,pyconvert_rules(case.target,t()))==expected case.name
     else
-        @assert length(ExpandedConvert.pyconvert_get_rules(Int,t))==expected case.name
+        @assert length(ExpandedConvert.pyconvert_get_rules(case.target,t))==expected case.name
     end
 end
 preference_names=("two_matching_first_success","two_matching_first_declines",
@@ -143,12 +150,12 @@ open(joinpath(@__DIR__,"convert-expanded-$label.tsv"),"w") do io
     for case in cases
         f=case.run
         @assert case.valid(f()) case.name
-        cache=expanded_cache(case.target)
+        target=case.target
         for mode in (warm_only ? ("warm",) : ("warm","selection_miss","invalidated"))
             trial=if mode=="warm"
                 @benchmark $f() seconds=1.0 samples=5000
             elseif mode=="selection_miss"
-                @benchmark $f() setup=(empty!($cache)) seconds=0.4 samples=200 evals=1
+                @benchmark $f() setup=(expanded_selection_miss!($target)) seconds=0.4 samples=200 evals=1
             else
                 @benchmark $f() setup=(expanded_invalidate!()) seconds=0.4 samples=40 evals=1
             end

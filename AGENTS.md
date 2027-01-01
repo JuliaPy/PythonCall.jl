@@ -43,6 +43,9 @@ The majority of tests live in the Julia package; Python tests cover functionalit
 - Julia also writes `~/.julia/logs/manifest_usage.toml` during dependency discovery,
   including PythonCall startup through CondaPkg. Cache permissions must include
   `~/.julia/logs`, in addition to compiled packages, artifacts and registries.
+- Run the Julia and Python suites sequentially when sharing a Julia depot.
+  Concurrent precompilation can remove a cache file while the `exe = @ENV`
+  subprocess in `test/C.jl` is opening it, causing a spurious missing `.ji` error.
 - Notebook tests start a Jupyter kernel using local sockets. A sandbox that blocks
   sockets can run the ordinary Python tests but cannot run `--nbval` successfully.
 - Loopback TCP permission alone may be insufficient for notebook tests: ZeroMQ
@@ -51,6 +54,9 @@ The majority of tests live in the Julia package; Python tests cover functionalit
   succeeded but creating a route Netlink socket failed with `EPERM`.
 - Use the absolute installed Julia executable in a restricted sandbox to avoid
   Juliaup's configuration lock. Installed channels may differ from those listed above.
+- On Julia 1.13.5, a generated function can fail with `UndefVarError` if its generator
+  calls a helper defined later in the file. Define the helper first, as for
+  `_unwrap_unionall` and `_type_lb` in `src/Utils/Utils.jl`.
 - `JULIA_PKG_OFFLINE=true` lets JuliaPkg resolve the development Python test
   environment using installed packages without refreshing registries or cloning
   uncached package versions.
@@ -66,6 +72,11 @@ The majority of tests live in the Julia package; Python tests cover functionalit
   different PID namespace. A reused small PID can make later runs wait for that
   lock indefinitely. Prefer an explicit installed Python/Null backend for
   focused conversion tests; do not remove a lock without checking its owner.
+- To run focused tests with the root CondaPkg environment when `test/.CondaPkg`
+  is locked, use `--project` from the root with `JULIA_LOAD_PATH=@:$PWD/test:@stdlib`
+  and `JULIA_CONDAPKG_OFFLINE=true`. This makes TestItemRunner available while
+  keeping the root project active. For example, run
+  `using TestItemRunner; TestItemRunner.run_tests(pwd(); filter=i->i.name=="gui")`.
 - `pysrc/juliacall/juliapkg.json` is tracked; restore its original contents after using the development copy for Python tests.
 
 ## Meta instructions

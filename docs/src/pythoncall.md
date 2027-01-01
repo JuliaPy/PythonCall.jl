@@ -162,7 +162,7 @@ julia> pyconvert(Vector{Float32}, x)
  5.6
 
 julia> pyconvert(Any, x)
-2-element PyList{Any}:
+2-element Vector{Float64}:
  3.4
  5.6
 ```
@@ -171,15 +171,13 @@ In the above example, we converted a Python list to a Julia vector in three ways
 - `pyconvert(Vector, x)` returned a `Vector{Float64}` since all the list items are floats.
 - `pyconvert(Vector{Float32}, x)` specified the element type, so the floats were converted
   to `Float32`.
-- `pyconvert(Any, x)` returned a `PyList{Py}` which is a no-copy wrapper around the original
-  list `x`, viewing it as a `AbstractVector{Py}`. Since it is a wrapper, mutating it
-  mutates `x` and vice-versa.
+- `pyconvert(Any, x)` inferred the same `Vector{Float64}` as `pyconvert(Vector, x)`.
+  Changing the vector leaves the Python list unchanged. For a shared view, use
+  `pyconvert(PyList, x)`, which returns a `PyList{Any}`.
 
-See [here](@ref py2jl) for the rules regarding how `pyconvert(T, x)` works. If `x` is an
-immutable scalar type (such as an `int` or `str`) then `pyconvert(Any, x)` may return the
-corresponding Julia object (such as an `Integer` or `String`). Otherwise it will typically
-return either a [wrapper type](@ref py-wrappers) (such as `PyList{Py}` in the above
-example) or will fall back to returning a [`Py`](@ref).
+See the [conversion rules](@ref py2jl) for details. `pyconvert(Any, x)` also converts
+Python dictionaries and sets to native Julia containers. It wraps generic iterators
+in `PyIterable` and falls back to [`Py`](@ref) when no rule succeeds.
 
 ## [Wrapper types](@id py-wrappers)
 
@@ -192,7 +190,7 @@ wrapped object, and vice versa.
 See [here](@ref python-wrappers) for details of all the wrapper types provided by
 PythonCall.
 
-We have already seen [`PyList`](@ref). It wraps any Python sequence (such as a list) as
+The [`PyList`](@ref) constructor wraps a Python sequence (such as a list) as
 a Julia vector:
 
 ```julia-repl
